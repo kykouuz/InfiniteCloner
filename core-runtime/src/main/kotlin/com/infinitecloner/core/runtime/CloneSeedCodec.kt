@@ -35,6 +35,7 @@ object CloneSeedCodec {
             sourceVersionCode = fields["sourceVersionCode"]?.toLongOrNull() ?: 0L,
             createdAtEpochMs = fields["createdAtEpochMs"]?.toLongOrNull() ?: 0L,
             virtualDeviceProfile = profile,
+            customRemark = fields["customRemark"]?.takeIf { it.isNotBlank() },
         )
     }
 
@@ -54,6 +55,9 @@ object CloneSeedCodec {
             append(",\"virtualVaid\":\"").append(escape(profile.vaid)).append('"')
             append(",\"virtualAaid\":\"").append(escape(profile.aaid)).append('"')
             append(",\"virtualHardwareSerial\":\"").append(escape(profile.hardwareSerial)).append('"')
+        }
+        seed.customRemark?.trim()?.takeIf { it.isNotEmpty() }?.let { remark ->
+            append(",\"customRemark\":\"").append(escape(remark)).append('"')
         }
         append('}')
     }

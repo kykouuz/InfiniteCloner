@@ -1,16 +1,23 @@
 package com.infinitecloner.manager
 
+import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
+import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import com.infinitecloner.core.clone.ClonePlatformGateway
 import com.infinitecloner.core.clone.InstalledSourceApp
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
 
 class AndroidPlatformGateway(
     private val context: Context,
@@ -56,6 +63,23 @@ class AndroidPlatformGateway(
         }
     }
 
+    override fun loadAppIconPng(packageName: String): ByteArray? {
+        return runCatching {
+            val drawable = context.packageManager.getApplicationIcon(packageName)
+            val bitmap = Bitmap.createBitmap(ICON_RENDER_SIZE, ICON_RENDER_SIZE, Bitmap.Config.ARGB_8888)
+            try {
+                val canvas = Canvas(bitmap)
+                drawable.setBounds(0, 0, ICON_RENDER_SIZE, ICON_RENDER_SIZE)
+                drawable.draw(canvas)
+                val out = ByteArrayOutputStream()
+                bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+                out.toByteArray()
+            } finally {
+                bitmap.recycle()
+            }
+        }.getOrNull()
+    }
+
     override fun requestInstallApk(apkFile: File, clonePackageName: String): Boolean {
         if (!apkFile.isFile) return false
         if (!context.packageManager.canRequestPackageInstalls()) {
@@ -69,6 +93,66 @@ class AndroidPlatformGateway(
             return false
         }
 
+        val sessionOutcome = runCatching {
+            installViaPackageInstallerSession(apkFile, clonePackageName)
+        }
+        if (sessionOutcome.isSuccess) {
+            return sessionOutcome.getOrThrow()
+        }
+
+        // Fallback to standard ACTION_VIEW installer intent if PackageInstaller session setup fails
+        return dispatchViewInstallIntent(apkFile)
+    }
+
+    private fun installViaPackageInstallerSession(apkFile: File, clonePackageName: String): Boolean {
+        val packageInstaller = context.packageManager.packageInstaller
+        val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
+            setAppPackageName(clonePackageName)
+            setSize(apkFile.length())
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)
+            }
+        }
+
+        val token = UUID.randomUUID().toString()
+        val pendingHandle = SystemInstallResultReceiver.registerPending(token)
+        var sessionId = -1
+        try {
+            sessionId = packageInstaller.createSession(params)
+            packageInstaller.openSession(sessionId).use { session ->
+                session.openWrite("base.apk", 0L, apkFile.length()).use { out ->
+                    apkFile.inputStream().use { input ->
+                        input.copyTo(out)
+                    }
+                    session.fsync(out)
+                }
+
+                val callbackIntent = Intent(context, SystemInstallResultReceiver::class.java).apply {
+                    action = SystemInstallResultReceiver.ACTION_INSTALL_RESULT
+                    putExtra(SystemInstallResultReceiver.EXTRA_SESSION_TOKEN, token)
+                }
+                val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+                val pendingIntent = PendingIntent.getBroadcast(
+                    context,
+                    requestCodeSeq.incrementAndGet(),
+                    callbackIntent,
+                    flags,
+                )
+                session.commit(pendingIntent.intentSender)
+            }
+            return pendingHandle.await(USER_INSTALL_TIMEOUT_SECONDS)
+        } catch (err: Exception) {
+            if (sessionId != -1) {
+                runCatching { packageInstaller.abandonSession(sessionId) }
+            }
+            SystemInstallResultReceiver.unregisterPending(token)
+            throw err
+        } finally {
+            SystemInstallResultReceiver.unregisterPending(token)
+        }
+    }
+
+    private fun dispatchViewInstallIntent(apkFile: File): Boolean {
         val apkUri = FileProvider.getUriForFile(
             context,
             "${context.packageName}.fileprovider",
@@ -80,5 +164,11 @@ class AndroidPlatformGateway(
         }
         context.startActivity(installIntent)
         return true
+    }
+
+    companion object {
+        private const val ICON_RENDER_SIZE = 192
+        private const val USER_INSTALL_TIMEOUT_SECONDS = 180L
+        private val requestCodeSeq = AtomicInteger(2000)
     }
 }

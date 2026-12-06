@@ -10,11 +10,16 @@ import org.junit.Assert.fail
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.awt.Color
+import java.awt.image.BufferedImage
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.security.MessageDigest
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
+import javax.imageio.ImageIO
 
 class CloneOrchestratorTest {
 
@@ -480,6 +485,365 @@ class CloneOrchestratorTest {
         }
     }
 
+    @Test
+    fun filtersSourceAppsByNameOrPackageAllocatesAscendingSlotsSkippingOccupiedAndAppliesCustomRemark() {
+        val ulearningApk = createDummyApk("ulearning_s1.apk", entries = listOf("classes.dex", "lib/arm64-v8a/liba.so"))
+        val viaApk = createDummyApk("via_s1.apk", entries = listOf("classes.dex"))
+        val sportApk = createDummyApk("sport_s1.apk", entries = listOf("classes.dex", "lib/arm64-v8a/libb.so"))
+        val cloneApk = createDummyApk("existing_clone.apk", entries = listOf("classes.dex"))
+        val stubFixture = loadStubTemplateFixture()
+
+        val fakeGateway = FakeClonePlatformGateway(
+            apps = listOf(
+                InstalledSourceApp(
+                    packageName = "cn.ulearning.yxy",
+                    displayName = "优学院",
+                    versionName = "1.9.85",
+                    versionCode = 100L,
+                    baseApkPath = ulearningApk,
+                ),
+                InstalledSourceApp(
+                    packageName = "mark.via",
+                    displayName = "Via 浏览器",
+                    versionName = "6.8.0",
+                    versionCode = 200L,
+                    baseApkPath = viaApk,
+                ),
+                InstalledSourceApp(
+                    packageName = "com.zjwh.android_wh_physicalfitness",
+                    displayName = "运动世界",
+                    versionName = "7.3.70",
+                    versionCode = 401L,
+                    baseApkPath = sportApk,
+                ),
+                // Occupied clone slots #1 and #3 for 优学院, and #2 for Via (must not interfere)
+                InstalledSourceApp(
+                    packageName = CloneOrchestrator.buildClonePackageName("cn.ulearning.yxy", 1),
+                    displayName = "优学院 #1",
+                    versionName = "1.0.0",
+                    versionCode = 1L,
+                    baseApkPath = cloneApk,
+                ),
+                InstalledSourceApp(
+                    packageName = CloneOrchestrator.buildClonePackageName("cn.ulearning.yxy", 3),
+                    displayName = "优学院 #3",
+                    versionName = "1.0.0",
+                    versionCode = 1L,
+                    baseApkPath = cloneApk,
+                ),
+                InstalledSourceApp(
+                    packageName = CloneOrchestrator.buildClonePackageName("mark.via", 2),
+                    displayName = "Via #2",
+                    versionName = "1.0.0",
+                    versionCode = 1L,
+                    baseApkPath = cloneApk,
+                ),
+            ),
+        )
+
+        val orchestrator = CloneOrchestrator(
+            platformGateway = fakeGateway,
+            storageDir = tempFolder.newFolder("search_slot_storage"),
+            stubTemplateApkProvider = { stubFixture },
+        )
+
+        // Real-time search by display name (Chinese/English case-insensitive) and package name
+        assertEquals(3, orchestrator.listSourceApps("").size)
+        assertEquals(listOf("cn.ulearning.yxy"), orchestrator.listSourceApps("优学").map { it.packageName })
+        assertEquals(listOf("mark.via"), orchestrator.listSourceApps("VIA").map { it.packageName })
+        assertEquals(
+            listOf("com.zjwh.android_wh_physicalfitness"),
+            orchestrator.listSourceApps("physicalfitness").map { it.packageName },
+        )
+        assertTrue(orchestrator.listSourceApps("不存在的应用").isEmpty())
+
+        // Occupied slots are scoped strictly per source app and skipped in ascending order without upper cap
+        assertEquals(setOf(1, 3), orchestrator.findOccupiedSlots("cn.ulearning.yxy"))
+        assertEquals(listOf(2, 4, 5, 6, 7), orchestrator.allocateNextSlots("cn.ulearning.yxy", 5))
+        assertEquals(12, orchestrator.allocateNextSlots("mark.via", 12).size)
+        assertEquals(listOf(1, 3, 4), orchestrator.allocateNextSlots("mark.via", 3))
+
+        // Existing clone count is reflected on catalog items
+        val ulearningItem = orchestrator.listSourceApps("优学").single()
+        assertEquals(2, ulearningItem.installedCloneCount)
+
+        // Custom remark overrides desktop title and persists into clone seed
+        val remarkedClone = orchestrator.createClone(
+            sourcePackageName = "cn.ulearning.yxy",
+            slotNumber = 2,
+            remark = "  张三的优学院  ",
+        )
+        assertEquals("张三的优学院", remarkedClone.displayName)
+        assertEquals("张三的优学院", remarkedClone.remark)
+        ZipFile(remarkedClone.apkFile).use { zip ->
+            val manifest = BinaryManifestInspector.inspect(zip.getInputStream(zip.getEntry("AndroidManifest.xml")).readBytes())
+            assertEquals("张三的优学院", manifest.applicationLabel)
+            val seedJson = zip.getInputStream(zip.getEntry("assets/ic_clone_seed.json"))
+                .bufferedReader(Charsets.UTF_8)
+                .readText()
+            assertTrue(seedJson.contains("\"cloneDisplayName\":\"张三的优学院\""))
+            assertTrue(seedJson.contains("\"customRemark\":\"张三的优学院\""))
+        }
+    }
+
+    @Test
+    fun compositesHighContrastSlotBadgeOntoSourceIconAndEmbedsValidPngInSignedApk() {
+        val sourceApk = createDummyApk("icon_source.apk", entries = listOf("classes.dex"))
+        val stubFixture = loadStubTemplateFixture()
+        val solidGreenIconPng = createSolidPngBytes(width = 128, height = 128, rgb = 0x22C55E)
+
+        val fakeGateway = FakeClonePlatformGateway(
+            apps = listOf(
+                InstalledSourceApp(
+                    packageName = "cn.ulearning.yxy",
+                    displayName = "优学院",
+                    versionName = "1.9.85",
+                    versionCode = 100L,
+                    baseApkPath = sourceApk,
+                ),
+                InstalledSourceApp(
+                    packageName = "mark.via",
+                    displayName = "Via",
+                    versionName = "6.8.0",
+                    versionCode = 200L,
+                    baseApkPath = sourceApk,
+                ),
+            ),
+            icons = mapOf("cn.ulearning.yxy" to solidGreenIconPng),
+        )
+
+        val orchestrator = CloneOrchestrator(
+            platformGateway = fakeGateway,
+            storageDir = tempFolder.newFolder("badge_icon_storage"),
+            stubTemplateApkProvider = { stubFixture },
+        )
+
+        val slot1 = orchestrator.createClone("cn.ulearning.yxy", slotNumber = 1)
+        val slot12 = orchestrator.createClone("cn.ulearning.yxy", slotNumber = 12)
+        val fallbackIconSlot = orchestrator.createClone("mark.via", slotNumber = 3)
+
+        val slot1IconBytes = readLauncherIconPngFromApk(slot1.apkFile)
+        val slot12IconBytes = readLauncherIconPngFromApk(slot12.apkFile)
+        val fallbackIconBytes = readLauncherIconPngFromApk(fallbackIconSlot.apkFile)
+
+        // Verify distinct slot numbers produce visually distinct PNG icon artifacts
+        assertFalse("Slot #1 and #12 icons must differ", slot1IconBytes.contentEquals(slot12IconBytes))
+
+        // Decode with independent JVM ImageIO oracle
+        val img1 = ImageIO.read(ByteArrayInputStream(slot1IconBytes))
+        assertNotNull("Embedded slot #1 icon must be a valid PNG", img1)
+        assertEquals(192, img1.width)
+        assertEquals(192, img1.height)
+
+        // Top-left preserves original source app green icon color (#22C55E)
+        val topLeft = Color(img1.getRGB(24, 24), true)
+        assertTrue("Top-left should preserve source green channel, got $topLeft", topLeft.green > 170 && topLeft.red < 60)
+
+        // Bottom-right badge region contains high-contrast badge pixels (non-green crimson & crisp white glyphs/border)
+        var whitePixelsInBadge = 0
+        var contrastBadgeFillPixels = 0
+        for (y in 120 until 188) {
+            for (x in 100 until 188) {
+                val c = Color(img1.getRGB(x, y), true)
+                if (c.red > 230 && c.green > 230 && c.blue > 230) whitePixelsInBadge++
+                if (c.red > 180 && c.green < 70 && c.blue < 90) contrastBadgeFillPixels++
+            }
+        }
+        assertTrue("Expected crisp white border/glyph pixels in badge area, got $whitePixelsInBadge", whitePixelsInBadge > 200)
+        assertTrue("Expected high-contrast badge fill pixels in badge area, got $contrastBadgeFillPixels", contrastBadgeFillPixels > 400)
+
+        // Fallback icon (when source icon is null) still renders a valid 192x192 badged PNG
+        val fallbackImg = ImageIO.read(ByteArrayInputStream(fallbackIconBytes))
+        assertNotNull("Fallback icon must be a valid PNG", fallbackImg)
+        assertEquals(192, fallbackImg.width)
+        assertEquals(192, fallbackImg.height)
+
+        // APK remains Android 15 V2/V3 signature verified and PNG entry is STORED + 4-byte aligned
+        for (apk in listOf(slot1.apkFile, slot12.apkFile)) {
+            val verify = ApkVerifier.Builder(apk)
+                .setMinCheckedPlatformVersion(24)
+                .setMaxCheckedPlatformVersion(35)
+                .build()
+                .verify()
+            assertTrue("APK with badged icon must verify on Android 15: ${verify.errors}", verify.isVerified)
+            ZipFile(apk).use { zip ->
+                val iconEntry = zip.entries().toList().single { it.name.startsWith("res/") && it.name.endsWith(".png") }
+                assertEquals(ZipEntry.STORED, iconEntry.method)
+                assertEquals(0L, findZipEntryDataOffset(apk, iconEntry.name) % 4L)
+            }
+        }
+    }
+
+    @Test
+    fun batchCreatesArbitraryCountViaShizukuSilentQueueWithProgressSkippingOccupiedSlots() {
+        val ulearningApk = createDummyApk("ulearning_batch.apk", entries = listOf("classes.dex", "lib/arm64-v8a/liba.so"))
+        val cloneApk = createDummyApk("existing_batch_clone.apk", entries = listOf("classes.dex"))
+        val stubFixture = loadStubTemplateFixture()
+
+        val fakeGateway = FakeClonePlatformGateway(
+            apps = listOf(
+                InstalledSourceApp(
+                    packageName = "cn.ulearning.yxy",
+                    displayName = "优学院",
+                    versionName = "1.9.85",
+                    versionCode = 100L,
+                    baseApkPath = ulearningApk,
+                ),
+                InstalledSourceApp(
+                    packageName = CloneOrchestrator.buildClonePackageName("cn.ulearning.yxy", 1),
+                    displayName = "优学院 #1",
+                    versionName = "1.0.0",
+                    versionCode = 1L,
+                    baseApkPath = cloneApk,
+                ),
+                InstalledSourceApp(
+                    packageName = CloneOrchestrator.buildClonePackageName("cn.ulearning.yxy", 3),
+                    displayName = "优学院 #3",
+                    versionName = "1.0.0",
+                    versionCode = 1L,
+                    baseApkPath = cloneApk,
+                ),
+            ),
+            icons = mapOf("cn.ulearning.yxy" to createSolidPngBytes(96, 96, 0x3B82F6)),
+        )
+        val fakeShizuku = FakePrivilegedApkInstaller(currentStatus = ShizukuStatus.READY)
+        val orchestrator = CloneOrchestrator(
+            platformGateway = fakeGateway,
+            storageDir = tempFolder.newFolder("batch_shizuku_storage"),
+            stubTemplateApkProvider = { stubFixture },
+            privilegedInstaller = fakeShizuku,
+        )
+
+        assertEquals(ShizukuStatus.READY, orchestrator.currentShizukuStatus())
+        assertEquals(InstallMode.SHIZUKU_SILENT, orchestrator.currentInstallMode())
+
+        val progressEvents = mutableListOf<BatchCloneProgress>()
+        val batch = orchestrator.createClonesBatch(
+            request = BatchCloneRequest(
+                sourcePackageName = "cn.ulearning.yxy",
+                count = 5,
+                remark = "测试班",
+            ),
+            onProgress = { progressEvents += it },
+        )
+
+        assertEquals("cn.ulearning.yxy", batch.sourcePackageName)
+        assertEquals(5, batch.requestedCount)
+        assertEquals(listOf(2, 4, 5, 6, 7), batch.allocatedSlots)
+        assertEquals(5, batch.succeededCount)
+        assertEquals(0, batch.failedCount)
+        assertEquals(InstallMode.SHIZUKU_SILENT, batch.installModeUsed)
+
+        // All 5 clones went exclusively through Shizuku silent queue — zero system installer popups
+        assertEquals(5, fakeShizuku.silentInstallRequests.size)
+        assertTrue("Expected zero system installer popups when Shizuku is READY", fakeGateway.installRequests.isEmpty())
+        assertEquals(
+            listOf(2, 4, 5, 6, 7).map { CloneOrchestrator.buildClonePackageName("cn.ulearning.yxy", it) },
+            fakeShizuku.silentInstallRequests.map { it.second },
+        )
+
+        // Desktop titles incorporate user remark + ascending slot numbers, and every virtual device profile is unique
+        assertEquals(
+            listOf("测试班 #2", "测试班 #4", "测试班 #5", "测试班 #6", "测试班 #7"),
+            batch.items.map { it.displayName },
+        )
+        assertEquals(5, batch.items.mapNotNull { it.result?.virtualDeviceProfile?.oaid }.toSet().size)
+        assertEquals(5, batch.items.mapNotNull { it.result?.virtualDeviceProfile?.androidId }.toSet().size)
+
+        // Live progress reported building -> installing -> completed for all 5 items in order
+        assertEquals(15, progressEvents.size)
+        assertEquals(
+            listOf(1, 2, 3, 4, 5),
+            progressEvents.filter { it.stage == BatchCloneStage.COMPLETED_ITEM }.map { it.currentIndex },
+        )
+        assertTrue(progressEvents.all { it.totalCount == 5 && it.installMode == InstallMode.SHIZUKU_SILENT })
+
+        // Single-item batch with custom remark uses the exact remark as desktop title
+        val singleBatch = orchestrator.createClonesBatch(
+            BatchCloneRequest(
+                sourcePackageName = "cn.ulearning.yxy",
+                count = 1,
+                remark = "张三主号",
+            ),
+        )
+        assertEquals("张三主号", singleBatch.items.single().displayName)
+    }
+
+    @Test
+    fun fallsBackWithoutErrorToSystemInstallerWhenShizukuUnavailableOrDropsMidQueue() {
+        val sourceApk = createDummyApk("fallback_source.apk", entries = listOf("classes.dex"))
+        val stubFixture = loadStubTemplateFixture()
+        val sourceApp = InstalledSourceApp(
+            packageName = "mark.via",
+            displayName = "Via",
+            versionName = "6.8.0",
+            versionCode = 200L,
+            baseApkPath = sourceApk,
+        )
+
+        // 1. All unavailable Shizuku states smoothly fall back to system installer without error
+        for (unavailableStatus in listOf(
+            ShizukuStatus.NOT_INSTALLED,
+            ShizukuStatus.NOT_RUNNING,
+            ShizukuStatus.PERMISSION_REQUIRED,
+        )) {
+            val gateway = FakeClonePlatformGateway(apps = listOf(sourceApp))
+            val shizuku = FakePrivilegedApkInstaller(currentStatus = unavailableStatus)
+            val orchestrator = CloneOrchestrator(
+                platformGateway = gateway,
+                storageDir = tempFolder.newFolder("fallback_${unavailableStatus.name}"),
+                stubTemplateApkProvider = { stubFixture },
+                privilegedInstaller = shizuku,
+            )
+
+            assertEquals(unavailableStatus, orchestrator.currentShizukuStatus())
+            assertEquals(InstallMode.SYSTEM_INSTALLER, orchestrator.currentInstallMode())
+
+            val batch = orchestrator.createClonesBatch(
+                BatchCloneRequest(sourcePackageName = "mark.via", count = 2),
+            )
+            assertEquals(2, batch.succeededCount)
+            assertEquals(0, batch.failedCount)
+            assertEquals(InstallMode.SYSTEM_INSTALLER, batch.installModeUsed)
+            assertTrue("Shizuku must not be invoked when status=$unavailableStatus", shizuku.silentInstallRequests.isEmpty())
+            assertEquals(2, gateway.installRequests.size)
+        }
+
+        // 2. Mid-queue Shizuku drop triggers graceful fallback to system installer for the remaining item
+        val midDropGateway = FakeClonePlatformGateway(apps = listOf(sourceApp))
+        var callCount = 0
+        val flakyShizuku = FakePrivilegedApkInstaller(
+            currentStatus = ShizukuStatus.READY,
+            onInstall = { _, _ ->
+                callCount++
+                if (callCount == 1) {
+                    InstallOutcome(succeeded = true, mode = InstallMode.SHIZUKU_SILENT)
+                } else {
+                    InstallOutcome(
+                        succeeded = false,
+                        mode = InstallMode.SHIZUKU_SILENT,
+                        message = "Shizuku binder died",
+                        requiresFallback = true,
+                    )
+                }
+            },
+        )
+        val midDropOrchestrator = CloneOrchestrator(
+            platformGateway = midDropGateway,
+            storageDir = tempFolder.newFolder("fallback_mid_drop"),
+            stubTemplateApkProvider = { stubFixture },
+            privilegedInstaller = flakyShizuku,
+        )
+
+        val midDropBatch = midDropOrchestrator.createClonesBatch(
+            BatchCloneRequest(sourcePackageName = "mark.via", count = 2),
+        )
+        assertEquals(2, midDropBatch.succeededCount)
+        assertEquals(InstallMode.SHIZUKU_SILENT, midDropBatch.items[0].installMode)
+        assertEquals(InstallMode.SYSTEM_INSTALLER, midDropBatch.items[1].installMode)
+        assertEquals(1, midDropGateway.installRequests.size)
+    }
+
     private fun loadStubTemplateFixture(): File {
         val stream = requireNotNull(
             javaClass.classLoader.getResourceAsStream("fixtures/stub-template-fixture.apk"),
@@ -542,8 +906,29 @@ class CloneOrchestratorTest {
         return file
     }
 
+    private fun createSolidPngBytes(width: Int, height: Int, rgb: Int): ByteArray {
+        val img = BufferedImage(width, height, BufferedImage.TYPE_INT_ARGB)
+        val argb = (0xFF shl 24) or (rgb and 0xFFFFFF)
+        for (y in 0 until height) {
+            for (x in 0 until width) {
+                img.setRGB(x, y, argb)
+            }
+        }
+        val out = ByteArrayOutputStream()
+        ImageIO.write(img, "png", out)
+        return out.toByteArray()
+    }
+
+    private fun readLauncherIconPngFromApk(apkFile: File): ByteArray {
+        ZipFile(apkFile).use { zip ->
+            val iconEntry = zip.entries().toList().single { it.name.startsWith("res/") && it.name.endsWith(".png") }
+            return zip.getInputStream(iconEntry).use { it.readBytes() }
+        }
+    }
+
     private class FakeClonePlatformGateway(
         private val apps: List<InstalledSourceApp>,
+        private val icons: Map<String, ByteArray> = emptyMap(),
     ) : ClonePlatformGateway {
         val installRequests = mutableListOf<Pair<File, String>>()
 
@@ -552,6 +937,24 @@ class CloneOrchestratorTest {
         override fun requestInstallApk(apkFile: File, clonePackageName: String): Boolean {
             installRequests += apkFile to clonePackageName
             return true
+        }
+
+        override fun loadAppIconPng(packageName: String): ByteArray? = icons[packageName]
+    }
+
+    private class FakePrivilegedApkInstaller(
+        private val currentStatus: ShizukuStatus,
+        private val onInstall: (File, String) -> InstallOutcome = { _, _ ->
+            InstallOutcome(succeeded = true, mode = InstallMode.SHIZUKU_SILENT)
+        },
+    ) : PrivilegedApkInstaller {
+        val silentInstallRequests = mutableListOf<Pair<File, String>>()
+
+        override fun status(): ShizukuStatus = currentStatus
+
+        override fun installSilently(apkFile: File, clonePackageName: String): InstallOutcome {
+            silentInstallRequests += apkFile to clonePackageName
+            return onInstall(apkFile, clonePackageName)
         }
     }
 }

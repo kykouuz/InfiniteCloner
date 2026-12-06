@@ -22,6 +22,7 @@ internal object CloneApkBuilder {
         manifestRewriteRequest: ManifestRewriteRequest,
         seedJsonPayload: String,
         signingMaterial: SigningMaterial,
+        launcherIconPng: ByteArray? = null,
     ) {
         require(stubTemplateApk.isFile) { "Stub template APK not found: ${stubTemplateApk.absolutePath}" }
         outputSignedApk.parentFile?.mkdirs()
@@ -33,6 +34,7 @@ internal object CloneApkBuilder {
                 unsignedApk = unsignedApk,
                 manifestRewriteRequest = manifestRewriteRequest,
                 seedJsonBytes = seedJsonPayload.toByteArray(Charsets.UTF_8),
+                launcherIconPng = launcherIconPng,
             )
             signApk(unsignedApk, outputSignedApk, signingMaterial)
         } finally {
@@ -45,23 +47,31 @@ internal object CloneApkBuilder {
         unsignedApk: File,
         manifestRewriteRequest: ManifestRewriteRequest,
         seedJsonBytes: ByteArray,
+        launcherIconPng: ByteArray?,
     ) {
         ZipFile(stubTemplateApk).use { inputZip ->
+            val allEntries = inputZip.entries().toList()
+            val iconEntryNames = if (launcherIconPng != null) {
+                resolveLauncherIconEntries(allEntries.map { it.name })
+            } else {
+                emptySet()
+            }
+
             val countingOut = CountingOutputStream(unsignedApk.outputStream().buffered())
             ZipOutputStream(countingOut).use { zos ->
-                val entries = inputZip.entries()
-                while (entries.hasMoreElements()) {
-                    val entry = entries.nextElement()
+                for (entry in allEntries) {
                     val name = entry.name
                     if (entry.isDirectory || isSignatureMetadataEntry(name) || name == CLONE_SEED_ASSET_ENTRY) {
                         continue
                     }
 
-                    val rawBytes = inputZip.getInputStream(entry).use { it.readBytes() }
-                    val payload = if (name == MANIFEST_ENTRY) {
-                        AxmlManifestRewriter.rewrite(rawBytes, manifestRewriteRequest)
-                    } else {
-                        rawBytes
+                    val payload = when {
+                        name == MANIFEST_ENTRY -> {
+                            val rawBytes = inputZip.getInputStream(entry).use { it.readBytes() }
+                            AxmlManifestRewriter.rewrite(rawBytes, manifestRewriteRequest)
+                        }
+                        launcherIconPng != null && name in iconEntryNames -> launcherIconPng
+                        else -> inputZip.getInputStream(entry).use { it.readBytes() }
                     }
 
                     val alignment = requiredAlignmentForEntry(name, entry.method)
@@ -76,6 +86,14 @@ internal object CloneApkBuilder {
                 writeDeflatedEntry(zos, CLONE_SEED_ASSET_ENTRY, seedJsonBytes)
             }
         }
+    }
+
+    private fun resolveLauncherIconEntries(entryNames: List<String>): Set<String> {
+        val resPngs = entryNames.filter { it.startsWith("res/") && it.endsWith(".png", ignoreCase = true) }
+        val explicitIcons = resPngs.filter { it.contains("ic_launcher", ignoreCase = true) }
+        if (explicitIcons.isNotEmpty()) return explicitIcons.toSet()
+        // AGP optimizeReleaseResources shortens stub-template's single ic_launcher.png (e.g. res/Ko.png)
+        return if (resPngs.size == 1) setOf(resPngs.single()) else emptySet()
     }
 
     private fun signApk(
@@ -104,6 +122,7 @@ internal object CloneApkBuilder {
         return when {
             name == RESOURCES_ARSC_ENTRY -> 4
             name.endsWith(".so") -> 16384
+            name.endsWith(".png", ignoreCase = true) -> 4
             originalMethod == ZipEntry.STORED -> 4
             else -> 0
         }

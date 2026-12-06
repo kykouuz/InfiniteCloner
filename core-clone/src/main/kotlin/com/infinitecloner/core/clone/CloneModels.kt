@@ -29,6 +29,26 @@ data class SourceAppCatalogItem(
     val incompatibilityReason: String? = null,
     val canCreateClone: Boolean = abiCompatibility == AbiCompatibility.COMPATIBLE,
     val splitApkCount: Int = 0,
+    val installedCloneCount: Int = 0,
+)
+
+enum class ShizukuStatus {
+    READY,
+    PERMISSION_REQUIRED,
+    NOT_RUNNING,
+    NOT_INSTALLED,
+}
+
+enum class InstallMode {
+    SHIZUKU_SILENT,
+    SYSTEM_INSTALLER,
+}
+
+data class InstallOutcome(
+    val succeeded: Boolean,
+    val mode: InstallMode,
+    val message: String? = null,
+    val requiresFallback: Boolean = false,
 )
 
 data class CloneCreationResult(
@@ -40,7 +60,55 @@ data class CloneCreationResult(
     val signingCertificateSha256: String,
     val installDispatched: Boolean,
     val virtualDeviceProfile: VirtualDeviceProfile,
+    val remark: String? = null,
+    val installMode: InstallMode = InstallMode.SYSTEM_INSTALLER,
 )
+
+data class BatchCloneRequest(
+    val sourcePackageName: String,
+    val count: Int,
+    val remark: String? = null,
+    val slotRemarks: List<String> = emptyList(),
+)
+
+enum class BatchCloneStage {
+    BUILDING_APK,
+    INSTALLING,
+    COMPLETED_ITEM,
+    FAILED_ITEM,
+}
+
+data class BatchCloneProgress(
+    val currentIndex: Int,
+    val totalCount: Int,
+    val slotNumber: Int,
+    val cloneDisplayName: String,
+    val stage: BatchCloneStage,
+    val installMode: InstallMode,
+    val message: String,
+)
+
+data class BatchCloneItemResult(
+    val slotNumber: Int,
+    val clonePackageName: String,
+    val displayName: String,
+    val remark: String?,
+    val result: CloneCreationResult?,
+    val installMode: InstallMode,
+    val installSucceeded: Boolean,
+    val errorMessage: String? = null,
+)
+
+data class BatchCloneResult(
+    val sourcePackageName: String,
+    val requestedCount: Int,
+    val allocatedSlots: List<Int>,
+    val items: List<BatchCloneItemResult>,
+    val installModeUsed: InstallMode,
+) {
+    val succeededCount: Int get() = items.count { it.installSucceeded }
+    val failedCount: Int get() = items.size - succeededCount
+}
 
 class IncompatibleSourceAppException(
     val packageName: String,
@@ -50,4 +118,10 @@ class IncompatibleSourceAppException(
 interface ClonePlatformGateway {
     fun listInstalledApps(): List<InstalledSourceApp>
     fun requestInstallApk(apkFile: File, clonePackageName: String): Boolean
+    fun loadAppIconPng(packageName: String): ByteArray? = null
+}
+
+interface PrivilegedApkInstaller {
+    fun status(): ShizukuStatus
+    fun installSilently(apkFile: File, clonePackageName: String): InstallOutcome
 }

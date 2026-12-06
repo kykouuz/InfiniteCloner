@@ -44,6 +44,20 @@
             android:textSize="12sp" />
 
         <TextView
+            android:id="@+id/tvInstalledClonesBadge"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="3dp"
+            android:background="#DBEAFE"
+            android:paddingStart="6dp"
+            android:paddingTop="2dp"
+            android:paddingEnd="6dp"
+            android:paddingBottom="2dp"
+            android:textColor="#1D4ED8"
+            android:textSize="11sp"
+            android:visibility="gone" />
+
+        <TextView
             android:id="@+id/tvCompatibilityWarning"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -58,6 +72,6 @@
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:minHeight="38dp"
-        android:text="@string/create_clone_slot1"
+        android:text="@string/create_clone_batch"
         android:textSize="12sp" />
 </LinearLayout>

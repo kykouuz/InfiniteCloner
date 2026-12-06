@@ -20,6 +20,7 @@ data class CloneSeed(
     val sourceVersionCode: Long,
     val createdAtEpochMs: Long,
     val virtualDeviceProfile: VirtualDeviceProfile? = null,
+    val customRemark: String? = null,
 )
 
 data class SourceAppRuntimeInfo(
