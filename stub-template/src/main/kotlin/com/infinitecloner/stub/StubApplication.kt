@@ -12,11 +12,9 @@ import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.content.pm.ProviderInfo
 import android.content.res.Resources
-import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Process
-import android.provider.Settings
 import android.util.Log
 import com.infinitecloner.core.runtime.BootstrapDecision
 import com.infinitecloner.core.runtime.CloneIdentityContext
@@ -63,10 +61,9 @@ class StubApplication : Application() {
 
         if (decision is BootstrapDecision.LaunchSourceApp) {
             StubRuntimeSession.targetPackageName = decision.seed.targetPackageName
-            val virtualProfile = decision.seed.virtualDeviceProfile ?: StubRuntime.generateVirtualDeviceProfile()
-            StubRuntimeSession.virtualDeviceProfile = virtualProfile
+            StubRuntimeSession.virtualDeviceProfile = decision.virtualDeviceProfile
             try {
-                prepareSourceRuntimeEnvironment(base, decision.sourceInfo, virtualProfile)
+                prepareSourceRuntimeEnvironment(base, decision.sourceInfo, decision.virtualDeviceProfile)
             } catch (t: Throwable) {
                 Log.e(TAG, "Failed preparing dynamic source runtime", t)
                 StubRuntimeSession.decision = recordStartupFailure(
@@ -100,11 +97,6 @@ class StubApplication : Application() {
                     title = "源应用初始化异常",
                     throwable = t,
                 )
-            }
-        }
-        if (StubRuntimeSession.decision is BootstrapDecision.LaunchSourceApp) {
-            StubRuntimeSession.virtualDeviceProfile?.let { profile ->
-                verifyVirtualDeviceProfileActive(profile)
             }
         }
     }
@@ -277,7 +269,7 @@ class StubApplication : Application() {
         // (d) Build ClassLoader & Resources targeting unmodified genuine source APK (+ Split APKs)
         val loadPlan = StubRuntime.resolveSourceApkLoadPlan(sourceInfo)
         val splitDirsArray = loadPlan.splitApkPaths.toTypedArray().takeIf { it.isNotEmpty() }
-        val splitNamesArray = sourceInfo.splitNames.toTypedArray().takeIf { it.isNotEmpty() }
+        val splitNamesArray = loadPlan.splitNames.toTypedArray().takeIf { it.isNotEmpty() }
         Log.i(
             TAG,
             "Resolved source APK load plan for $sourcePkg: codeApks=${loadPlan.codeApkPaths.size}, " +
@@ -485,35 +477,6 @@ class StubApplication : Application() {
         // Capture final mInitialApplication (packer may have replaced itself with decrypted Application)
         val finalApp = AndroidReflection.getFieldValue(currentActivityThread, "mInitialApplication") as? Application
         StubRuntimeSession.sourceApplication = finalApp ?: realApp
-    }
-
-    private fun verifyVirtualDeviceProfileActive(profile: VirtualDeviceProfile) {
-        val observedAndroidId = runCatching {
-            Settings.Secure.getString(contentResolver, Settings.Secure.ANDROID_ID)
-        }.getOrNull()
-        val observedOaid = runCatching {
-            contentResolver.query(
-                Uri.parse("content://com.vivo.vms.IdProvider/IdentifierId/OAID"),
-                null,
-                null,
-                null,
-                null,
-            )?.use { cursor ->
-                if (cursor.moveToFirst()) {
-                    val idx = cursor.getColumnIndex("value")
-                    if (idx >= 0) cursor.getString(idx) else null
-                } else {
-                    null
-                }
-            }
-        }.getOrNull()
-        Log.i(
-            TAG,
-            "VirtualDeviceProfile active: androidIdMatch=${observedAndroidId == profile.androidId} " +
-                "androidIdPrefix=${observedAndroidId?.take(4)} " +
-                "oaidMatch=${observedOaid == profile.oaid} " +
-                "oaidPrefix=${observedOaid?.take(8)}",
-        )
     }
 
     private fun installInProcessSourceProviders(base: Context) {

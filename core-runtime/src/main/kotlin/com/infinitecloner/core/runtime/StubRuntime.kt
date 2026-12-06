@@ -39,9 +39,13 @@ object StubRuntime {
             )
         }
 
+        val profile = requireNotNull(seed.virtualDeviceProfile) {
+            "Resolved clone seed must carry a persisted VirtualDeviceProfile"
+        }
         return BootstrapDecision.LaunchSourceApp(
             seed = seed,
             sourceInfo = sourceInfo,
+            virtualDeviceProfile = profile,
         )
     }
 

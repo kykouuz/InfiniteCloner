@@ -8,13 +8,19 @@ object CloneSeedCodec {
         val vaid = fields["virtualVaid"]
         val aaid = fields["virtualAaid"]
         val hardwareSerial = fields["virtualHardwareSerial"]
-        val profile = if (!androidId.isNullOrBlank() && !oaid.isNullOrBlank()) {
+        val profile = if (
+            !androidId.isNullOrBlank() &&
+            !oaid.isNullOrBlank() &&
+            !vaid.isNullOrBlank() &&
+            !aaid.isNullOrBlank() &&
+            !hardwareSerial.isNullOrBlank()
+        ) {
             VirtualDeviceProfile(
                 androidId = androidId,
                 oaid = oaid,
-                vaid = vaid?.takeIf { it.isNotBlank() } ?: oaid,
-                aaid = aaid?.takeIf { it.isNotBlank() } ?: oaid,
-                hardwareSerial = hardwareSerial?.takeIf { it.isNotBlank() } ?: "000000000000000",
+                vaid = vaid,
+                aaid = aaid,
+                hardwareSerial = hardwareSerial,
             )
         } else {
             null

@@ -12,11 +12,16 @@ internal object SourceApkLoadPlanner {
         if (basePath.isNotEmpty()) {
             seen += basePath
         }
+        val hasAlignedSplitNames = sourceInfo.splitNames.size == sourceInfo.splitApkPaths.size
         val normalizedSplits = mutableListOf<String>()
-        for (raw in sourceInfo.splitApkPaths) {
-            val trimmed = raw.trim()
+        val normalizedSplitNames = mutableListOf<String>()
+        for (i in sourceInfo.splitApkPaths.indices) {
+            val trimmed = sourceInfo.splitApkPaths[i].trim()
             if (trimmed.isNotEmpty() && seen.add(trimmed)) {
                 normalizedSplits += trimmed
+                if (hasAlignedSplitNames) {
+                    normalizedSplitNames += sourceInfo.splitNames[i]
+                }
             }
         }
 
@@ -47,6 +52,7 @@ internal object SourceApkLoadPlanner {
         return SourceApkLoadPlan(
             baseApkPath = basePath,
             splitApkPaths = normalizedSplits,
+            splitNames = normalizedSplitNames,
             codeApkPaths = codeApks,
             resourceApkPaths = allApks,
             nativeLibrarySearchPaths = nativeSearchPaths,

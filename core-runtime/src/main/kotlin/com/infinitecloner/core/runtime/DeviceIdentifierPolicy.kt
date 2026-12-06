@@ -8,6 +8,7 @@ internal object DeviceIdentifierPolicy {
     private val VIVO_DEFAULT_COLUMNS = listOf("id", "key", "value")
     private val SETTINGS_DEFAULT_COLUMNS = listOf("name", "value")
     private val SELECTION_ANDROID_ID_REGEX = Regex("(?i)\\bname\\s*=\\s*['\"]?android_id['\"]?")
+    private val USER_ID_AUTHORITY_PREFIX_REGEX = Regex("^\\d+@")
 
     fun resolveSettingsCall(
         authority: String?,
@@ -15,7 +16,8 @@ internal object DeviceIdentifierPolicy {
         key: String?,
         profile: VirtualDeviceProfile,
     ): DeviceIdentifierDecision {
-        val matchesAuthority = authority == null || authority == SETTINGS_AUTHORITY
+        val normalizedAuth = stripUserIdPrefix(authority)
+        val matchesAuthority = normalizedAuth == null || normalizedAuth == SETTINGS_AUTHORITY
         if (matchesAuthority && method == METHOD_GET_SECURE && key == KEY_ANDROID_ID) {
             return DeviceIdentifierDecision.SpoofString(profile.androidId)
         }
@@ -30,12 +32,18 @@ internal object DeviceIdentifierPolicy {
         projection: List<String>?,
         profile: VirtualDeviceProfile,
     ): DeviceIdentifierCursorDecision {
+        val normalizedAuth = stripUserIdPrefix(authority)
         val normalizedPath = path?.trim('/') ?: ""
-        return when (authority) {
+        return when (normalizedAuth) {
             VIVO_ID_PROVIDER_AUTHORITY -> resolveVivoIdProviderQuery(normalizedPath, projection, profile)
             SETTINGS_AUTHORITY -> resolveSettingsSecureQuery(normalizedPath, selection, selectionArgs, projection, profile)
             else -> DeviceIdentifierCursorDecision.PassThrough
         }
+    }
+
+    private fun stripUserIdPrefix(authority: String?): String? {
+        if (authority == null) return null
+        return USER_ID_AUTHORITY_PREFIX_REGEX.replaceFirst(authority, "")
     }
 
     fun resolveDeviceIdentifierServiceCall(

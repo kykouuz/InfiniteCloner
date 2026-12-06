@@ -38,6 +38,7 @@ data class SourceAppRuntimeInfo(
 data class SourceApkLoadPlan(
     val baseApkPath: String,
     val splitApkPaths: List<String>,
+    val splitNames: List<String>,
     val codeApkPaths: List<String>,
     val resourceApkPaths: List<String>,
     val nativeLibrarySearchPaths: List<String>,
@@ -53,6 +54,7 @@ sealed class BootstrapDecision {
     data class LaunchSourceApp(
         val seed: CloneSeed,
         val sourceInfo: SourceAppRuntimeInfo,
+        val virtualDeviceProfile: VirtualDeviceProfile,
     ) : BootstrapDecision()
 
     data class ShowRecoveryGuide(

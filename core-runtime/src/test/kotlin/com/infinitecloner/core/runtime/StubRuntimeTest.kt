@@ -406,6 +406,10 @@ class StubRuntimeTest {
             DeviceIdentifierDecision.SpoofString(profile.androidId),
             StubRuntime.resolveSettingsCall(null, "GET_secure", "android_id", profile),
         )
+        assertEquals(
+            DeviceIdentifierDecision.SpoofString(profile.androidId),
+            StubRuntime.resolveSettingsCall("0@settings", "GET_secure", "android_id", profile),
+        )
         // Other settings keys pass through untouched
         assertEquals(
             DeviceIdentifierDecision.PassThrough,
@@ -438,6 +442,20 @@ class StubRuntimeTest {
             ),
             StubRuntime.resolveDeviceIdentifierQuery(
                 authority = "com.vivo.vms.IdProvider",
+                path = "/IdentifierId/OAID",
+                selection = null,
+                selectionArgs = null,
+                projection = listOf("value"),
+                profile = profile,
+            ),
+        )
+        assertEquals(
+            DeviceIdentifierCursorDecision.SpoofRow(
+                columns = listOf("value"),
+                values = listOf(profile.oaid),
+            ),
+            StubRuntime.resolveDeviceIdentifierQuery(
+                authority = "0@com.vivo.vms.IdProvider",
                 path = "/IdentifierId/OAID",
                 selection = null,
                 selectionArgs = null,
@@ -628,6 +646,16 @@ class StubRuntimeTest {
                 baseApk.absolutePath,
                 "   ",
             ),
+            splitNames = listOf(
+                "feature_running",
+                "config.arm64_v8a",
+                "config.zh",
+                "config.xxhdpi",
+                "config.armeabi_v7a",
+                "config.zh_dup",
+                "base_dup",
+                "blank_dup",
+            ),
             nativeLibraryDir = "/data/app/com.example.splitapp/lib/arm64",
         )
 
@@ -643,6 +671,16 @@ class StubRuntimeTest {
                 arm32OnlySplit.absolutePath,
             ),
             plan.splitApkPaths,
+        )
+        assertEquals(
+            listOf(
+                "feature_running",
+                "config.arm64_v8a",
+                "config.zh",
+                "config.xxhdpi",
+                "config.armeabi_v7a",
+            ),
+            plan.splitNames,
         )
         // Code DEX path includes base + code-bearing feature split (not resource-only/lib-only splits)
         assertEquals(

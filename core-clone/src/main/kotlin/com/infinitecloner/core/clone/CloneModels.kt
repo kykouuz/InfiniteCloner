@@ -29,10 +29,7 @@ data class SourceAppCatalogItem(
     val incompatibilityReason: String? = null,
     val canCreateClone: Boolean = abiCompatibility == AbiCompatibility.COMPATIBLE,
     val splitApkCount: Int = 0,
-) {
-    val isSplitApk: Boolean
-        get() = splitApkCount > 0
-}
+)
 
 data class CloneCreationResult(
     val sourcePackageName: String,
