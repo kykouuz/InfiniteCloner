@@ -8,6 +8,7 @@ internal data class ManifestRewriteRequest(
     val newPackageName: String,
     val newApplicationLabel: String,
     val mirroredPermissions: List<String>,
+    val foregroundServiceTypes: Int = 0,
 )
 
 internal object AxmlManifestRewriter {
@@ -22,11 +23,13 @@ internal object AxmlManifestRewriter {
 
     private const val UTF8_FLAG = 0x00000100
     private const val TYPE_STRING = 0x03
+    private const val TYPE_INT_HEX = 0x11
     private const val ANDROID_NAMESPACE_URI = "http://schemas.android.com/apk/res/android"
 
     private const val ATTR_RES_ID_LABEL = 0x01010001
     private const val ATTR_RES_ID_NAME = 0x01010003
     private const val ATTR_RES_ID_AUTHORITIES = 0x01010018
+    private const val ATTR_RES_ID_FOREGROUND_SERVICE_TYPE = 0x01010599
 
     private val COMPONENT_TAGS = setOf("application", "activity", "activity-alias", "service", "receiver", "provider")
 
@@ -187,6 +190,26 @@ internal object AxmlManifestRewriter {
                         )
                         authAttr.setStringValue(pool.addString(rewrittenAuth))
                     }
+                }
+            }
+
+            if (tagName == "service" && node.ns == -1) {
+                val fgsAttr = node.attributes.firstOrNull {
+                    isAndroidAttr(it, androidNsUriIndex, "foregroundServiceType", ATTR_RES_ID_FOREGROUND_SERVICE_TYPE, pool, resourceMap)
+                }
+                if (request.foregroundServiceTypes != 0) {
+                    if (fgsAttr != null) {
+                        fgsAttr.setIntHexValue(request.foregroundServiceTypes)
+                    } else if (resourceMap.indexOf(ATTR_RES_ID_FOREGROUND_SERVICE_TYPE) >= 0) {
+                        val fgsNameIdx = resourceMap.indexOf(ATTR_RES_ID_FOREGROUND_SERVICE_TYPE)
+                        node.attributes += XmlAttribute.intHexAttr(
+                            ns = androidNsUriIndex,
+                            name = fgsNameIdx,
+                            value = request.foregroundServiceTypes,
+                        )
+                    }
+                } else if (fgsAttr != null) {
+                    node.attributes.remove(fgsAttr)
                 }
             }
 
@@ -566,6 +589,14 @@ internal object AxmlManifestRewriter {
             valueData = stringIndex
         }
 
+        fun setIntHexValue(value: Int) {
+            rawValue = -1
+            valueSize = 8
+            valueRes0 = 0
+            valueType = TYPE_INT_HEX
+            valueData = value
+        }
+
         companion object {
             fun stringAttr(ns: Int, name: Int, stringIndex: Int): XmlAttribute = XmlAttribute(
                 ns = ns,
@@ -575,6 +606,16 @@ internal object AxmlManifestRewriter {
                 valueRes0 = 0,
                 valueType = TYPE_STRING,
                 valueData = stringIndex,
+            )
+
+            fun intHexAttr(ns: Int, name: Int, value: Int): XmlAttribute = XmlAttribute(
+                ns = ns,
+                name = name,
+                rawValue = -1,
+                valueSize = 8,
+                valueRes0 = 0,
+                valueType = TYPE_INT_HEX,
+                valueData = value,
             )
         }
     }

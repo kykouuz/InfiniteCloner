@@ -19,10 +19,11 @@ class AndroidPlatformGateway(
     @Suppress("DEPRECATION")
     override fun listInstalledApps(): List<InstalledSourceApp> {
         val pm = context.packageManager
+        val flags = PackageManager.GET_PERMISSIONS or PackageManager.GET_SERVICES
         val packages = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            pm.getInstalledPackages(PackageManager.PackageInfoFlags.of(PackageManager.GET_PERMISSIONS.toLong()))
+            pm.getInstalledPackages(PackageManager.PackageInfoFlags.of(flags.toLong()))
         } else {
-            pm.getInstalledPackages(PackageManager.GET_PERMISSIONS)
+            pm.getInstalledPackages(flags)
         }
 
         return packages.mapNotNull { pkgInfo ->
@@ -32,6 +33,14 @@ class AndroidPlatformGateway(
             val isSystem = (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0 || !hasLaunchIntent
 
             val label = runCatching { appInfo.loadLabel(pm).toString() }.getOrDefault(pkgInfo.packageName)
+            val fgsMask = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                pkgInfo.services.orEmpty().fold(0) { acc, svc ->
+                    val svcType = svc.foregroundServiceType
+                    if (svcType > 0) acc or svcType else acc
+                }
+            } else {
+                0
+            }
 
             InstalledSourceApp(
                 packageName = pkgInfo.packageName,
@@ -41,6 +50,7 @@ class AndroidPlatformGateway(
                 baseApkPath = File(sourceDir),
                 splitApkPaths = appInfo.splitSourceDirs?.map(::File).orEmpty(),
                 requestedPermissions = pkgInfo.requestedPermissions?.toList().orEmpty(),
+                foregroundServiceTypes = fgsMask,
                 isSystemApp = isSystem,
             )
         }

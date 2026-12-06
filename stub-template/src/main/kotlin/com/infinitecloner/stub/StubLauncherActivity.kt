@@ -52,7 +52,9 @@ class StubLauncherActivity : Activity() {
     }
 
     private fun openRecoveryGuide(title: String, message: String) {
-        val intent = Intent(this, RecoveryGuideActivity::class.java).apply {
+        val clonePkg = StubRuntimeSession.clonePackageName.ifEmpty { packageName }
+        val intent = Intent().apply {
+            setClassName(clonePkg, RecoveryGuideActivity::class.java.name)
             putExtra(RecoveryGuideActivity.EXTRA_TITLE, title)
             putExtra(RecoveryGuideActivity.EXTRA_MESSAGE, message)
         }
@@ -61,6 +63,25 @@ class StubLauncherActivity : Activity() {
 }
 
 open class StubProxyActivity : Activity()
-class StubProxyActivitySingleTop : StubProxyActivity()
-class StubProxyActivitySingleTask : StubProxyActivity()
-class StubProxyActivitySingleInstance : StubProxyActivity()
+open class StubProxyActivitySingleTop : StubProxyActivity()
+class StubProxyActivitySingleTop1 : StubProxyActivitySingleTop()
+class StubProxyActivitySingleTop2 : StubProxyActivitySingleTop()
+class StubProxyActivitySingleTop3 : StubProxyActivitySingleTop()
+class StubProxyActivitySingleTop4 : StubProxyActivitySingleTop()
+class StubProxyActivitySingleTop5 : StubProxyActivitySingleTop()
+class StubProxyActivitySingleTop6 : StubProxyActivitySingleTop()
+class StubProxyActivitySingleTop7 : StubProxyActivitySingleTop()
+
+open class StubProxyActivitySingleTask : StubProxyActivity()
+class StubProxyActivitySingleTask1 : StubProxyActivitySingleTask()
+class StubProxyActivitySingleTask2 : StubProxyActivitySingleTask()
+class StubProxyActivitySingleTask3 : StubProxyActivitySingleTask()
+class StubProxyActivitySingleTask4 : StubProxyActivitySingleTask()
+class StubProxyActivitySingleTask5 : StubProxyActivitySingleTask()
+class StubProxyActivitySingleTask6 : StubProxyActivitySingleTask()
+class StubProxyActivitySingleTask7 : StubProxyActivitySingleTask()
+
+open class StubProxyActivitySingleInstance : StubProxyActivity()
+class StubProxyActivitySingleInstance1 : StubProxyActivitySingleInstance()
+class StubProxyActivitySingleInstance2 : StubProxyActivitySingleInstance()
+class StubProxyActivitySingleInstance3 : StubProxyActivitySingleInstance()

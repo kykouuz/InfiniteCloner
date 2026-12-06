@@ -15,6 +15,7 @@ data class InstalledSourceApp(
     val baseApkPath: File,
     val splitApkPaths: List<File> = emptyList(),
     val requestedPermissions: List<String> = emptyList(),
+    val foregroundServiceTypes: Int = 0,
     val isSystemApp: Boolean = false,
 )
 

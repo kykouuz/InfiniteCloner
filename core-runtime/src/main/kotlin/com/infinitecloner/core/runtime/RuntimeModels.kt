@@ -20,6 +20,7 @@ data class SourceAppRuntimeInfo(
     val splitApkPaths: List<String> = emptyList(),
     val nativeLibraryDir: String? = null,
     val applicationClassName: String? = null,
+    val appComponentFactory: String? = null,
     val launcherActivityName: String? = null,
     val applicationThemeResId: Int = 0,
 )
@@ -45,3 +46,53 @@ sealed class BootstrapDecision {
         val crashLogFile: File?,
     ) : BootstrapDecision()
 }
+
+data class CloneStoragePolicyContext(
+    val sourcePackageName: String,
+    val clonePackageName: String,
+    val userId: Int = 0,
+)
+
+enum class PathAccessMode {
+    ISOLATED_REDIRECT,
+    READ_ONLY_PASSTHROUGH,
+    SHARED_PASSTHROUGH,
+    ALREADY_ISOLATED,
+}
+
+data class PathResolution(
+    val originalPath: String,
+    val resolvedPath: String,
+    val mode: PathAccessMode,
+) {
+    val wasRedirected: Boolean
+        get() = mode == PathAccessMode.ISOLATED_REDIRECT
+}
+
+data class NativePathRedirectRule(
+    val sourcePrefix: String,
+    val targetPrefix: String,
+)
+
+data class CloneIdentityContext(
+    val sourcePackageName: String,
+    val clonePackageName: String,
+    val cloneUid: Int,
+)
+
+sealed class PackageQueryResolution {
+    data class SpoofAsSource(
+        val queryTargetPackage: String,
+        val visiblePackageName: String,
+        val spoofSignaturesAndSigningInfo: Boolean,
+        val preserveIsolatedDataDirs: Boolean,
+    ) : PackageQueryResolution()
+
+    data object PassThrough : PackageQueryResolution()
+}
+
+data class AttributionSourceEntry(
+    val uid: Int,
+    val packageName: String?,
+    val attributionTag: String? = null,
+)

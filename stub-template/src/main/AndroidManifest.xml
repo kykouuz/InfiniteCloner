@@ -6,7 +6,9 @@
     <application
         android:name="com.infinitecloner.stub.StubApplication"
         android:allowBackup="false"
+        android:hardwareAccelerated="true"
         android:label="InfiniteCloner Stub"
+        android:requestLegacyExternalStorage="true"
         android:supportsRtl="true"
         android:usesCleartextTraffic="true">
 
@@ -33,11 +35,25 @@
             android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar" />
 
         <activity
+            android:name="com.infinitecloner.stub.StubProxyActivityTranslucent"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|uiMode|density|locale|layoutDirection|fontScale"
+            android:exported="false"
+            android:launchMode="standard"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
+        <activity
             android:name="com.infinitecloner.stub.StubProxyActivitySingleTop"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|uiMode|density|locale|layoutDirection|fontScale"
             android:exported="false"
             android:launchMode="singleTop"
             android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar" />
+        <activity android:name="com.infinitecloner.stub.StubProxyActivitySingleTop1" android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|uiMode|density|locale|layoutDirection|fontScale" android:exported="false" android:launchMode="singleTop" android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar" />
+        <activity android:name="com.infinitecloner.stub.StubProxyActivitySingleTop2" android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|uiMode|density|locale|layoutDirection|fontScale" android:exported="false" android:launchMode="singleTop" android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar" />
+        <activity android:name="com.infinitecloner.stub.StubProxyActivitySingleTop3" android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|uiMode|density|locale|layoutDirection|fontScale" android:exported="false" android:launchMode="singleTop" android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar" />
+        <activity android:name="com.infinitecloner.stub.StubProxyActivitySingleTop4" android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|uiMode|density|locale|layoutDirection|fontScale" android:exported="false" android:launchMode="singleTop" android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar" />
+        <activity android:name="com.infinitecloner.stub.StubProxyActivitySingleTop5" android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|uiMode|density|locale|layoutDirection|fontScale" android:exported="false" android:launchMode="singleTop" android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar" />
+        <activity android:name="com.infinitecloner.stub.StubProxyActivitySingleTop6" android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|uiMode|density|locale|layoutDirection|fontScale" android:exported="false" android:launchMode="singleTop" android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar" />
+        <activity android:name="com.infinitecloner.stub.StubProxyActivitySingleTop7" android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|uiMode|density|locale|layoutDirection|fontScale" android:exported="false" android:launchMode="singleTop" android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar" />
 
         <activity
             android:name="com.infinitecloner.stub.StubProxyActivitySingleTask"
@@ -45,6 +61,13 @@
             android:exported="false"
             android:launchMode="singleTask"
             android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar" />
+        <activity android:name="com.infinitecloner.stub.StubProxyActivitySingleTask1" android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|uiMode|density|locale|layoutDirection|fontScale" android:exported="false" android:launchMode="singleTask" android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar" />
+        <activity android:name="com.infinitecloner.stub.StubProxyActivitySingleTask2" android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|uiMode|density|locale|layoutDirection|fontScale" android:exported="false" android:launchMode="singleTask" android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar" />
+        <activity android:name="com.infinitecloner.stub.StubProxyActivitySingleTask3" android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|uiMode|density|locale|layoutDirection|fontScale" android:exported="false" android:launchMode="singleTask" android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar" />
+        <activity android:name="com.infinitecloner.stub.StubProxyActivitySingleTask4" android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|uiMode|density|locale|layoutDirection|fontScale" android:exported="false" android:launchMode="singleTask" android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar" />
+        <activity android:name="com.infinitecloner.stub.StubProxyActivitySingleTask5" android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|uiMode|density|locale|layoutDirection|fontScale" android:exported="false" android:launchMode="singleTask" android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar" />
+        <activity android:name="com.infinitecloner.stub.StubProxyActivitySingleTask6" android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|uiMode|density|locale|layoutDirection|fontScale" android:exported="false" android:launchMode="singleTask" android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar" />
+        <activity android:name="com.infinitecloner.stub.StubProxyActivitySingleTask7" android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|uiMode|density|locale|layoutDirection|fontScale" android:exported="false" android:launchMode="singleTask" android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar" />
 
         <activity
             android:name="com.infinitecloner.stub.StubProxyActivitySingleInstance"
@@ -52,10 +75,33 @@
             android:exported="false"
             android:launchMode="singleInstance"
             android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar" />
+        <activity android:name="com.infinitecloner.stub.StubProxyActivitySingleInstance1" android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|uiMode|density|locale|layoutDirection|fontScale" android:exported="false" android:launchMode="singleInstance" android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar" />
+        <activity android:name="com.infinitecloner.stub.StubProxyActivitySingleInstance2" android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|uiMode|density|locale|layoutDirection|fontScale" android:exported="false" android:launchMode="singleInstance" android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar" />
+        <activity android:name="com.infinitecloner.stub.StubProxyActivitySingleInstance3" android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|uiMode|density|locale|layoutDirection|fontScale" android:exported="false" android:launchMode="singleInstance" android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar" />
+
+        <service
+            android:name="com.infinitecloner.stub.StubProxyService"
+            android:exported="false"
+            android:foregroundServiceType="shortService" />
+
+        <service
+            android:name="com.infinitecloner.stub.StubProxyService1"
+            android:exported="false"
+            android:foregroundServiceType="shortService" />
+
+        <receiver
+            android:name="com.infinitecloner.stub.StubProxyReceiver"
+            android:exported="false" />
 
         <provider
             android:name="com.infinitecloner.stub.StubBootstrapProvider"
             android:authorities="com.infinitecloner.stub.template.bootstrap"
             android:exported="false" />
+
+        <provider
+            android:name="com.infinitecloner.stub.StubProxyProvider"
+            android:authorities="com.infinitecloner.stub.template.proxy"
+            android:exported="false"
+            android:grantUriPermissions="true" />
     </application>
 </manifest>

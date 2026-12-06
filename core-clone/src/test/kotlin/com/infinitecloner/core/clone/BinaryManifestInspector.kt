@@ -3,11 +3,20 @@ package com.infinitecloner.core.clone
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
+internal data class DecodedService(
+    val name: String,
+    val foregroundServiceType: Int,
+)
+
 internal data class DecodedManifestSummary(
     val packageName: String?,
     val applicationLabel: String?,
     val providerAuthorities: List<String>,
     val usesPermissions: List<String>,
+    val activityNames: List<String>,
+    val services: List<DecodedService>,
+    val receiverNames: List<String>,
+    val providerNames: List<String>,
 )
 
 /**
@@ -31,6 +40,10 @@ internal object BinaryManifestInspector {
         var applicationLabel: String? = null
         val authorities = mutableListOf<String>()
         val permissions = mutableListOf<String>()
+        val activities = mutableListOf<String>()
+        val services = mutableListOf<DecodedService>()
+        val receivers = mutableListOf<String>()
+        val providers = mutableListOf<String>()
 
         var offset = headerSize
         while (offset + 8 <= totalSize) {
@@ -44,6 +57,8 @@ internal object BinaryManifestInspector {
                     val attrSize = buf.getShort(offset + 26).toInt() and 0xFFFF
                     val attrCount = buf.getShort(offset + 28).toInt() and 0xFFFF
                     var attrOff = offset + 16 + attrStart
+                    var elementName: String? = null
+                    var fgsType = 0
                     repeat(attrCount) {
                         val attrName = strings[buf.getInt(attrOff + 4)]
                         val rawValue = buf.getInt(attrOff + 8)
@@ -63,8 +78,16 @@ internal object BinaryManifestInspector {
                             tagName == "uses-permission" && attrName == "name" && strVal != null -> {
                                 permissions += strVal
                             }
+                            attrName == "name" && strVal != null -> elementName = strVal
+                            tagName == "service" && attrName == "foregroundServiceType" -> fgsType = valueData
                         }
                         attrOff += attrSize
+                    }
+                    when (tagName) {
+                        "activity" -> elementName?.let { activities += it }
+                        "service" -> elementName?.let { services += DecodedService(it, fgsType) }
+                        "receiver" -> elementName?.let { receivers += it }
+                        "provider" -> elementName?.let { providers += it }
                     }
                 }
             }
@@ -76,6 +99,10 @@ internal object BinaryManifestInspector {
             applicationLabel = applicationLabel,
             providerAuthorities = authorities,
             usesPermissions = permissions,
+            activityNames = activities,
+            services = services,
+            receiverNames = receivers,
+            providerNames = providers,
         )
     }
 

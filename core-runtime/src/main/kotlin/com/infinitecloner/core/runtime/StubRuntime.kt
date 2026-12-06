@@ -65,6 +65,50 @@ object StubRuntime {
         return CrashLogStore.readLatest(privateStorageDir)
     }
 
+    fun resolveStoragePath(path: String, context: CloneStoragePolicyContext): PathResolution {
+        return PathRedirectionPolicy.resolve(path, context)
+    }
+
+    fun nativeRedirectRules(context: CloneStoragePolicyContext): List<NativePathRedirectRule> {
+        return PathRedirectionPolicy.nativeRules(context)
+    }
+
+    fun resolvePackageInfoQuery(
+        queriedPackageName: String,
+        context: CloneIdentityContext,
+    ): PackageQueryResolution {
+        return DualFaceIdentityPolicy.resolvePackageInfoQuery(queriedPackageName, context)
+    }
+
+    fun resolveSystemServiceCallerPackage(
+        serviceInterface: String,
+        methodName: String,
+        passedPackageName: String?,
+        context: CloneIdentityContext,
+    ): String? {
+        return DualFaceIdentityPolicy.resolveSystemServiceCallerPackage(
+            serviceInterface = serviceInterface,
+            methodName = methodName,
+            passedPackageName = passedPackageName,
+            context = context,
+        )
+    }
+
+    fun resolveAttributionChain(
+        chain: List<AttributionSourceEntry>,
+        context: CloneIdentityContext,
+    ): List<AttributionSourceEntry> {
+        return DualFaceIdentityPolicy.resolveAttributionChain(chain, context)
+    }
+
+    fun resolveProviderAuthority(
+        authority: String,
+        ownedSourceAuthorities: Set<String>,
+        context: CloneIdentityContext,
+    ): String {
+        return DualFaceIdentityPolicy.resolveProviderAuthority(authority, ownedSourceAuthorities, context)
+    }
+
     private fun loadOrPersistSeed(seedJson: String?, stateFile: File): CloneSeed? {
         val assetSeed = seedJson?.takeIf { it.isNotBlank() }?.let { CloneSeedCodec.decode(it) }
         val persistedSeed = if (stateFile.isFile) {

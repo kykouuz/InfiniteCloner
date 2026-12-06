@@ -246,6 +246,89 @@ class CloneOrchestratorTest {
         assertTrue(slot1Authorities.intersect(slot2Authorities.toSet()).isEmpty())
     }
 
+    @Test
+    fun mirrorsRuntimePermissionsForegroundServiceTypesAndHotUpdatePlaceholdersIntoCloneManifest() {
+        val ulearningApk = createDummyApk(
+            "ulearning_source.apk",
+            entries = listOf("classes.dex", "lib/arm64-v8a/liblocSDK8b.so", "assets/ijm_lib/arm64-v8a/libexec.so"),
+        )
+        val stubFixture = loadStubTemplateFixture()
+        // location (0x08) | mediaProjection (0x20) | camera (0x40) | microphone (0x80)
+        val expectedFgsMask = 0x00000008 or 0x00000020 or 0x00000040 or 0x00000080
+
+        val fakeGateway = FakeClonePlatformGateway(
+            apps = listOf(
+                InstalledSourceApp(
+                    packageName = "cn.ulearning.yxy",
+                    displayName = "优学院",
+                    versionName = "1.9.85",
+                    versionCode = 20260710L,
+                    baseApkPath = ulearningApk,
+                    requestedPermissions = listOf(
+                        "android.permission.CAMERA",
+                        "android.permission.ACCESS_FINE_LOCATION",
+                        "android.permission.ACCESS_COARSE_LOCATION",
+                        "android.permission.RECORD_AUDIO",
+                        "android.permission.POST_NOTIFICATIONS",
+                        "android.permission.READ_MEDIA_IMAGES",
+                        "cn.ulearning.yxy.push.permission.MESSAGE",
+                    ),
+                    foregroundServiceTypes = expectedFgsMask,
+                ),
+            ),
+        )
+
+        val orchestrator = CloneOrchestrator(
+            platformGateway = fakeGateway,
+            storageDir = tempFolder.newFolder("ulearning_clone_storage"),
+            stubTemplateApkProvider = { stubFixture },
+        )
+
+        val clone = orchestrator.createClone(sourcePackageName = "cn.ulearning.yxy", slotNumber = 1)
+
+        // Android 15 V2/V3 signature remains valid after FGS and permission mirroring
+        val verifyResult = ApkVerifier.Builder(clone.apkFile)
+            .setMinCheckedPlatformVersion(24)
+            .setMaxCheckedPlatformVersion(35)
+            .build()
+            .verify()
+        assertTrue("APK verification failed: ${verifyResult.errors}", verifyResult.isVerified)
+
+        ZipFile(clone.apkFile).use { zip ->
+            val manifestBytes = zip.getInputStream(zip.getEntry("AndroidManifest.xml")).readBytes()
+            val decoded = BinaryManifestInspector.inspect(manifestBytes)
+
+            // Runtime permissions mirrored (custom foreign permissions excluded)
+            assertTrue("CAMERA missing", "android.permission.CAMERA" in decoded.usesPermissions)
+            assertTrue("ACCESS_FINE_LOCATION missing", "android.permission.ACCESS_FINE_LOCATION" in decoded.usesPermissions)
+            assertTrue("RECORD_AUDIO missing", "android.permission.RECORD_AUDIO" in decoded.usesPermissions)
+            assertTrue("POST_NOTIFICATIONS missing", "android.permission.POST_NOTIFICATIONS" in decoded.usesPermissions)
+            assertTrue("READ_MEDIA_IMAGES missing", "android.permission.READ_MEDIA_IMAGES" in decoded.usesPermissions)
+            assertFalse("Foreign custom permission should not be mirrored", "cn.ulearning.yxy.push.permission.MESSAGE" in decoded.usesPermissions)
+
+            // Android 14/15 FOREGROUND_SERVICE & per-type permissions auto-mirrored from foregroundServiceTypes
+            assertTrue("FOREGROUND_SERVICE missing", "android.permission.FOREGROUND_SERVICE" in decoded.usesPermissions)
+            assertTrue("FOREGROUND_SERVICE_LOCATION missing", "android.permission.FOREGROUND_SERVICE_LOCATION" in decoded.usesPermissions)
+            assertTrue("FOREGROUND_SERVICE_MEDIA_PROJECTION missing", "android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" in decoded.usesPermissions)
+            assertTrue("FOREGROUND_SERVICE_CAMERA missing", "android.permission.FOREGROUND_SERVICE_CAMERA" in decoded.usesPermissions)
+            assertTrue("FOREGROUND_SERVICE_MICROPHONE missing", "android.permission.FOREGROUND_SERVICE_MICROPHONE" in decoded.usesPermissions)
+
+            // Pre-declared hot-update placeholder components present (Activity, Service, Receiver, Provider)
+            assertTrue("Expected placeholder proxy activities", decoded.activityNames.any { it.contains("StubProxyActivity") })
+            assertTrue("Expected placeholder proxy services", decoded.services.any { it.name.contains("StubProxyService") })
+            assertTrue("Expected placeholder proxy receiver", decoded.receiverNames.any { it.contains("StubProxyReceiver") })
+            assertTrue("Expected placeholder proxy provider", decoded.providerNames.any { it.contains("StubProxyProvider") })
+
+            // Proxy services carry the mirrored Android 14/15 foregroundServiceType bitmask
+            val proxyServices = decoded.services.filter { it.name.contains("StubProxyService") }
+            assertTrue(proxyServices.isNotEmpty())
+            assertTrue(
+                "All proxy services must declare mirrored foregroundServiceType mask 0x${expectedFgsMask.toString(16)}, got $proxyServices",
+                proxyServices.all { (it.foregroundServiceType and expectedFgsMask) == expectedFgsMask },
+            )
+        }
+    }
+
     private fun loadStubTemplateFixture(): File {
         val stream = requireNotNull(
             javaClass.classLoader.getResourceAsStream("fixtures/stub-template-fixture.apk"),

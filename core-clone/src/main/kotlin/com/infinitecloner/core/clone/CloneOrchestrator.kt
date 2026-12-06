@@ -52,7 +52,10 @@ class CloneOrchestrator(
         val outputDir = File(storageDir, "apks").apply { mkdirs() }
         val outputApk = File(outputDir, "$clonePackageName.apk")
 
-        val safeMirroredPermissions = filterSafeMirrorPermissions(sourceApp.requestedPermissions)
+        val safeMirroredPermissions = buildMirroredPermissions(
+            requestedPermissions = sourceApp.requestedPermissions,
+            foregroundServiceTypes = sourceApp.foregroundServiceTypes,
+        )
         val seedJson = CloneSeedCodec.encode(
             CloneSeed(
                 seedVersion = 1,
@@ -73,6 +76,7 @@ class CloneOrchestrator(
                 newPackageName = clonePackageName,
                 newApplicationLabel = cloneDisplayName,
                 mirroredPermissions = safeMirroredPermissions,
+                foregroundServiceTypes = sourceApp.foregroundServiceTypes,
             ),
             seedJsonPayload = seedJson,
             signingMaterial = signingMaterial,
@@ -90,14 +94,29 @@ class CloneOrchestrator(
         )
     }
 
-    private fun filterSafeMirrorPermissions(permissions: List<String>): List<String> {
-        return permissions
-            .map { it.trim() }
-            .filter { perm ->
-                perm.startsWith("android.permission.") ||
-                    perm.startsWith("com.android.launcher.permission.")
+    private fun buildMirroredPermissions(
+        requestedPermissions: List<String>,
+        foregroundServiceTypes: Int,
+    ): List<String> {
+        val result = linkedSetOf<String>()
+        for (raw in requestedPermissions) {
+            val perm = raw.trim()
+            if (perm.startsWith("android.permission.") ||
+                perm.startsWith("com.android.launcher.permission.") ||
+                perm.startsWith("com.vivo.notification.permission.")
+            ) {
+                result += perm
             }
-            .distinct()
+        }
+        if (foregroundServiceTypes != 0) {
+            result += "android.permission.FOREGROUND_SERVICE"
+            for ((flag, permission) in FGS_TYPE_TO_PERMISSION) {
+                if ((foregroundServiceTypes and flag) != 0) {
+                    result += permission
+                }
+            }
+        }
+        return result.toList()
     }
 
     private fun InstalledSourceApp.allApkFiles(): List<File> =
@@ -110,6 +129,21 @@ class CloneOrchestrator(
         const val MANAGER_PACKAGE_NAME = "com.infinitecloner.manager"
         const val CLONE_PACKAGE_PREFIX = "com.infinitecloner.clone."
         const val STUB_TEMPLATE_PACKAGE = "com.infinitecloner.stub.template"
+
+        private val FGS_TYPE_TO_PERMISSION = listOf(
+            0x00000001 to "android.permission.FOREGROUND_SERVICE_DATA_SYNC",
+            0x00000002 to "android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK",
+            0x00000004 to "android.permission.FOREGROUND_SERVICE_PHONE_CALL",
+            0x00000008 to "android.permission.FOREGROUND_SERVICE_LOCATION",
+            0x00000010 to "android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE",
+            0x00000020 to "android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION",
+            0x00000040 to "android.permission.FOREGROUND_SERVICE_CAMERA",
+            0x00000080 to "android.permission.FOREGROUND_SERVICE_MICROPHONE",
+            0x00000100 to "android.permission.FOREGROUND_SERVICE_HEALTH",
+            0x00000200 to "android.permission.FOREGROUND_SERVICE_REMOTE_MESSAGING",
+            0x00000400 to "android.permission.FOREGROUND_SERVICE_SYSTEM_EXEMPTED",
+            0x40000000 to "android.permission.FOREGROUND_SERVICE_SPECIAL_USE",
+        )
 
         fun buildClonePackageName(sourcePackageName: String, slotNumber: Int): String {
             val sanitized = sourcePackageName

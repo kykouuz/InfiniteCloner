@@ -16,14 +16,48 @@ import android.util.Log
 internal object CloneIntentRewriter {
     const val EXTRA_TARGET_INTENT = "com.infinitecloner.stub.EXTRA_TARGET_INTENT"
 
-    private val STUB_MANIFEST_ACTIVITIES = setOf(
-        StubLauncherActivity::class.java.name,
-        RecoveryGuideActivity::class.java.name,
-        StubProxyActivity::class.java.name,
+    private val SINGLE_TOP_POOL = listOf(
         StubProxyActivitySingleTop::class.java.name,
-        StubProxyActivitySingleTask::class.java.name,
-        StubProxyActivitySingleInstance::class.java.name,
+        StubProxyActivitySingleTop1::class.java.name,
+        StubProxyActivitySingleTop2::class.java.name,
+        StubProxyActivitySingleTop3::class.java.name,
+        StubProxyActivitySingleTop4::class.java.name,
+        StubProxyActivitySingleTop5::class.java.name,
+        StubProxyActivitySingleTop6::class.java.name,
+        StubProxyActivitySingleTop7::class.java.name,
     )
+
+    private val SINGLE_TASK_POOL = listOf(
+        StubProxyActivitySingleTask::class.java.name,
+        StubProxyActivitySingleTask1::class.java.name,
+        StubProxyActivitySingleTask2::class.java.name,
+        StubProxyActivitySingleTask3::class.java.name,
+        StubProxyActivitySingleTask4::class.java.name,
+        StubProxyActivitySingleTask5::class.java.name,
+        StubProxyActivitySingleTask6::class.java.name,
+        StubProxyActivitySingleTask7::class.java.name,
+    )
+
+    private val SINGLE_INSTANCE_POOL = listOf(
+        StubProxyActivitySingleInstance::class.java.name,
+        StubProxyActivitySingleInstance1::class.java.name,
+        StubProxyActivitySingleInstance2::class.java.name,
+        StubProxyActivitySingleInstance3::class.java.name,
+    )
+
+    private val STUB_MANIFEST_ACTIVITIES: Set<String> = buildSet {
+        add(StubLauncherActivity::class.java.name)
+        add(RecoveryGuideActivity::class.java.name)
+        add(StubProxyActivity::class.java.name)
+        add(StubProxyActivityTranslucent::class.java.name)
+        addAll(SINGLE_TOP_POOL)
+        addAll(SINGLE_TASK_POOL)
+        addAll(SINGLE_INSTANCE_POOL)
+    }
+
+    private val assignedSingleTop = LinkedHashMap<String, String>()
+    private val assignedSingleTask = LinkedHashMap<String, String>()
+    private val assignedSingleInstance = LinkedHashMap<String, String>()
 
     fun wrapIfNeeded(intent: Intent): Intent {
         if (intent.hasExtra(EXTRA_TARGET_INTENT)) return intent
@@ -40,10 +74,10 @@ internal object CloneIntentRewriter {
         val resolvedClassName = rawInfo?.targetActivity?.let { resolveFullClassName(targetPkg, it) }
             ?: rawTargetClassName
         val activityInfo = StubRuntimeSession.sourceActivities[resolvedClassName] ?: rawInfo
-        val proxyClassName = selectProxyActivityClass(activityInfo?.launchMode ?: ActivityInfo.LAUNCH_MULTIPLE)
+        val proxyClassName = selectProxyActivityClass(resolvedClassName, activityInfo)
 
         val cleanTarget = Intent(intent).apply {
-            setComponent(ComponentName(clonePkg, resolvedClassName))
+            setComponent(ComponentName(targetPkg, resolvedClassName))
         }
         return Intent().apply {
             setClassName(clonePkg, proxyClassName)
@@ -55,7 +89,7 @@ internal object CloneIntentRewriter {
     @Suppress("DEPRECATION")
     fun unwrapTargetIntent(proxyIntent: Intent?): Intent? {
         if (proxyIntent == null) return null
-        proxyIntent.setExtrasClassLoader(StubRuntimeSession.cloneClassLoader ?: javaClass.classLoader)
+        proxyIntent.setExtrasClassLoader(StubRuntimeSession.activeClassLoader() ?: javaClass.classLoader)
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             proxyIntent.getParcelableExtra(EXTRA_TARGET_INTENT, Intent::class.java)
         } else {
@@ -64,13 +98,26 @@ internal object CloneIntentRewriter {
     }
 
     fun buildPatchedActivityInfo(targetClassName: String): ActivityInfo? {
-        val sourceInfo = StubRuntimeSession.sourceActivities[targetClassName] ?: return null
         val stubAppInfo = StubRuntimeSession.stubApplicationInfo ?: return null
-        return ActivityInfo(sourceInfo).apply {
-            packageName = StubRuntimeSession.clonePackageName
-            applicationInfo = stubAppInfo
-            if (theme == 0) {
+        val targetPkg = StubRuntimeSession.targetPackageName ?: StubRuntimeSession.clonePackageName
+        val sourceInfo = StubRuntimeSession.sourceActivities[targetClassName]
+        return if (sourceInfo != null) {
+            ActivityInfo(sourceInfo).apply {
+                packageName = targetPkg
+                applicationInfo = stubAppInfo
+                if (theme == 0) {
+                    theme = StubRuntimeSession.sourceApplicationTheme
+                }
+            }
+        } else {
+            // Hot-update fallback: source app added a new Activity not present in initial cache
+            ActivityInfo().apply {
+                name = targetClassName
+                packageName = targetPkg
+                applicationInfo = stubAppInfo
                 theme = StubRuntimeSession.sourceApplicationTheme
+                exported = false
+                enabled = true
             }
         }
     }
@@ -83,11 +130,26 @@ internal object CloneIntentRewriter {
         }
     }
 
-    private fun selectProxyActivityClass(launchMode: Int): String = when (launchMode) {
-        ActivityInfo.LAUNCH_SINGLE_TOP -> StubProxyActivitySingleTop::class.java.name
-        ActivityInfo.LAUNCH_SINGLE_TASK -> StubProxyActivitySingleTask::class.java.name
-        ActivityInfo.LAUNCH_SINGLE_INSTANCE -> StubProxyActivitySingleInstance::class.java.name
-        else -> StubProxyActivity::class.java.name
+    @Synchronized
+    private fun selectProxyActivityClass(targetClassName: String, info: ActivityInfo?): String {
+        val launchMode = info?.launchMode ?: ActivityInfo.LAUNCH_MULTIPLE
+        return when (launchMode) {
+            ActivityInfo.LAUNCH_SINGLE_TOP -> allocatePoolSlot(targetClassName, assignedSingleTop, SINGLE_TOP_POOL)
+            ActivityInfo.LAUNCH_SINGLE_TASK -> allocatePoolSlot(targetClassName, assignedSingleTask, SINGLE_TASK_POOL)
+            ActivityInfo.LAUNCH_SINGLE_INSTANCE -> allocatePoolSlot(targetClassName, assignedSingleInstance, SINGLE_INSTANCE_POOL)
+            else -> StubProxyActivity::class.java.name
+        }
+    }
+
+    private fun allocatePoolSlot(
+        targetClassName: String,
+        table: LinkedHashMap<String, String>,
+        pool: List<String>,
+    ): String {
+        table[targetClassName]?.let { return it }
+        val slot = pool[table.size % pool.size]
+        table[targetClassName] = slot
+        return slot
     }
 }
 
@@ -145,7 +207,9 @@ internal class CloneInstrumentation(
         requestCode: Int,
         options: Bundle?,
     ): ActivityResult? {
-        val rewritten = CloneIntentRewriter.wrapIfNeeded(intent)
+        val rewritten = StubProxyProvider.rewriteOutgoingIntentUris(
+            CloneIntentRewriter.wrapIfNeeded(intent),
+        )
         val method = AndroidReflection.findMethod(
             base.javaClass,
             "execStartActivity",
@@ -163,7 +227,22 @@ internal class CloneInstrumentation(
     override fun newActivity(cl: ClassLoader, className: String, intent: Intent): Activity {
         val unwrapped = CloneIntentRewriter.unwrapTargetIntent(intent)
         val realClassName = unwrapped?.component?.className ?: className
-        val effectiveCl = StubRuntimeSession.cloneClassLoader ?: cl
+
+        if (realClassName.startsWith("com.infinitecloner.stub.")) {
+            val stubCl = StubRuntimeSession.stubClassLoader ?: javaClass.classLoader!!
+            return stubCl.loadClass(realClassName).getDeclaredConstructor().newInstance() as Activity
+        }
+
+        val effectiveCl = StubRuntimeSession.activeClassLoader() ?: cl
+
+        val sourceFactory = StubRuntimeSession.sourceAppComponentFactory
+        if (sourceFactory != null) {
+            val fromFactory = runCatching {
+                sourceFactory.instantiateActivity(effectiveCl, realClassName, unwrapped ?: intent)
+            }.getOrNull()
+            if (fromFactory != null) return fromFactory
+        }
+
         return try {
             effectiveCl.loadClass(realClassName).getDeclaredConstructor().newInstance() as Activity
         } catch (t: Throwable) {

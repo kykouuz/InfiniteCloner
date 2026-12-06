@@ -1,23 +1,33 @@
 package com.infinitecloner.stub
 
+import android.annotation.SuppressLint
+import android.app.AppComponentFactory
 import android.app.Application
+import android.content.ContentProvider
 import android.content.Context
+import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.ApplicationInfo
+import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
+import android.content.pm.ProviderInfo
 import android.content.res.Resources
 import android.os.Build
 import android.os.Handler
+import android.os.Process
 import android.util.Log
 import com.infinitecloner.core.runtime.BootstrapDecision
+import com.infinitecloner.core.runtime.CloneIdentityContext
+import com.infinitecloner.core.runtime.CloneStoragePolicyContext
 import com.infinitecloner.core.runtime.SourceAppRuntimeInfo
 import com.infinitecloner.core.runtime.StubRuntime
 import org.lsposed.hiddenapibypass.HiddenApiBypass
 import java.io.File
+import java.lang.ref.WeakReference
 
 class StubApplication : Application() {
-    private var sourceApplication: Application? = null
     private var attachedBaseContext: Context? = null
+    private var genuineSourcePackageInfo: PackageInfo? = null
 
     override fun attachBaseContext(base: Context) {
         super.attachBaseContext(base)
@@ -80,7 +90,7 @@ class StubApplication : Application() {
                 Log.e(TAG, "Source Application.onCreate failed", t)
                 StubRuntimeSession.decision = recordStartupFailure(
                     storageDir = filesDir,
-                    clonePackage = packageName,
+                    clonePackage = StubRuntimeSession.clonePackageName,
                     targetPackage = decision.seed.targetPackageName,
                     title = "源应用初始化异常",
                     throwable = t,
@@ -118,7 +128,7 @@ class StubApplication : Application() {
                     privateStorageDir = base.filesDir,
                     threadName = thread.name,
                     throwable = throwable,
-                    clonePackageName = base.packageName,
+                    clonePackageName = StubRuntimeSession.clonePackageName,
                     targetPackageName = StubRuntimeSession.targetPackageName,
                 )
             }
@@ -130,7 +140,12 @@ class StubApplication : Application() {
     private fun probeSourceApp(base: Context, targetPackageName: String): SourceAppRuntimeInfo? {
         val pm = base.packageManager
         val pkgInfo = try {
-            val flags = PackageManager.GET_ACTIVITIES or PackageManager.GET_META_DATA
+            val flags = PackageManager.GET_ACTIVITIES or
+                PackageManager.GET_SERVICES or
+                PackageManager.GET_PROVIDERS or
+                PackageManager.GET_META_DATA or
+                PackageManager.GET_SIGNATURES or
+                PackageManager.GET_SIGNING_CERTIFICATES
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 pm.getPackageInfo(targetPackageName, PackageManager.PackageInfoFlags.of(flags.toLong()))
             } else {
@@ -141,12 +156,25 @@ class StubApplication : Application() {
         }
 
         val appInfo = pkgInfo.applicationInfo ?: return null
+        genuineSourcePackageInfo = pkgInfo
+
         val activitiesMap = linkedMapOf<String, ActivityInfo>()
         pkgInfo.activities?.forEach { info ->
             activitiesMap[info.name] = info
         }
         StubRuntimeSession.sourceActivities = activitiesMap
         StubRuntimeSession.sourceApplicationTheme = appInfo.theme
+
+        val ownedAuthorities = linkedSetOf<String>()
+        val providers = mutableListOf<ProviderInfo>()
+        pkgInfo.providers?.forEach { provider ->
+            providers += provider
+            provider.authority?.split(';')?.map { it.trim() }?.filter { it.isNotEmpty() }?.forEach {
+                ownedAuthorities += it
+            }
+        }
+        StubRuntimeSession.sourceOwnedAuthorities = ownedAuthorities
+        StubRuntimeSession.sourceProviders = providers
 
         val launchIntent = pm.getLaunchIntentForPackage(targetPackageName)
         val resolvedLaunchActivity = launchIntent?.let { intent ->
@@ -158,6 +186,12 @@ class StubApplication : Application() {
             resolvedInfo?.targetActivity ?: resolvedInfo?.name ?: intent.component?.className
         } ?: pkgInfo.activities?.firstOrNull()?.let { it.targetActivity ?: it.name }
 
+        val factoryName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            appInfo.appComponentFactory
+        } else {
+            null
+        }
+
         return SourceAppRuntimeInfo(
             packageName = targetPackageName,
             versionCode = pkgInfo.longVersionCode,
@@ -165,14 +199,60 @@ class StubApplication : Application() {
             splitApkPaths = appInfo.splitSourceDirs?.toList().orEmpty(),
             nativeLibraryDir = appInfo.nativeLibraryDir,
             applicationClassName = appInfo.className,
+            appComponentFactory = factoryName,
             launcherActivityName = resolvedLaunchActivity,
             applicationThemeResId = appInfo.theme,
         )
     }
 
+    @Suppress("UNCHECKED_CAST")
+    @SuppressLint("PrivateApi")
     private fun prepareSourceRuntimeEnvironment(base: Context, sourceInfo: SourceAppRuntimeInfo) {
+        val clonePkg = StubRuntimeSession.clonePackageName
+        val sourcePkg = sourceInfo.packageName
+        val cloneUid = Process.myUid()
+        val userId = cloneUid / 100000
+
+        // (a) Android 15 hidden API exemption FIRST
         HiddenApiBypass.addHiddenApiExemptions("")
 
+        // Snapshot clone's original ApplicationInfo & pre-create clone external dirs BEFORE spoofing package name
+        val cloneBaseAppInfo = ApplicationInfo(base.applicationInfo)
+        runCatching { base.getExternalFilesDir(null)?.mkdirs() }
+        runCatching { base.externalCacheDir?.mkdirs() }
+
+        val storageContext = CloneStoragePolicyContext(
+            sourcePackageName = sourcePkg,
+            clonePackageName = clonePkg,
+            userId = userId,
+        )
+        val identityContext = CloneIdentityContext(
+            sourcePackageName = sourcePkg,
+            clonePackageName = clonePkg,
+            cloneUid = cloneUid,
+        )
+        StubRuntimeSession.storagePolicyContext = storageContext
+        StubRuntimeSession.identityContext = identityContext
+
+        // (b) Install C-layer arm64-v8a filesystem path redirection hook BEFORE any source DEX/.so loads
+        NativeIoHook.install(
+            storageContext = storageContext,
+            clonePrivateFilesDir = base.filesDir,
+        )
+
+        // (c) Install Java/Binder dual-face identity & Android 15 AttributionSource hooks BEFORE source loads
+        val sourcePkgInfo = requireNotNull(genuineSourcePackageInfo) {
+            "Missing genuine source PackageInfo for $sourcePkg"
+        }
+        DualFaceBinderHooks.install(
+            base = base,
+            identity = identityContext,
+            storageContext = storageContext,
+            genuineSourcePackageInfo = sourcePkgInfo,
+            cloneBaseAppInfo = cloneBaseAppInfo,
+        )
+
+        // (d) Build ClassLoader & Resources targeting unmodified genuine source APK (+ splits)
         val apkList = buildList {
             add(sourceInfo.baseApkPath)
             addAll(sourceInfo.splitApkPaths)
@@ -184,15 +264,15 @@ class StubApplication : Application() {
         }.joinToString(File.pathSeparator)
 
         val stubClassLoader = base.classLoader
+        StubRuntimeSession.stubClassLoader = stubClassLoader
         val bootClassLoader = ClassLoader.getSystemClassLoader().parent ?: stubClassLoader.parent!!
-        val cloneClassLoader = CloneClassLoader(
+        var activeClassLoader: ClassLoader = CloneClassLoader(
             sourceDexPath = allApkPaths,
             sourceLibrarySearchPath = librarySearchPaths,
             stubClassLoader = stubClassLoader,
             bootClassLoader = bootClassLoader,
         )
-        StubRuntimeSession.cloneClassLoader = cloneClassLoader
-        Thread.currentThread().contextClassLoader = cloneClassLoader
+        StubRuntimeSession.cloneClassLoader = activeClassLoader
 
         val activityThreadClass = Class.forName("android.app.ActivityThread")
         val currentActivityThread = AndroidReflection.findMethod(activityThreadClass, "currentActivityThread")!!
@@ -200,13 +280,13 @@ class StubApplication : Application() {
 
         val loadedApk = AndroidReflection.getFieldValue(base, "mPackageInfo")
             ?: error("ContextImpl.mPackageInfo not found")
+        StubRuntimeSession.loadedApk = loadedApk
 
-        // Patch LoadedApk ClassLoader
-        AndroidReflection.setFieldValue(loadedApk, "mClassLoader", cloneClassLoader)
-        AndroidReflection.setFieldValue(loadedApk, "mDefaultClassLoader", cloneClassLoader)
-
-        // Patch LoadedApk ApplicationInfo paths (preserve clone packageName, uid, and isolated dataDir!)
+        // Patch LoadedApk ApplicationInfo: internal view sees source package & genuine APK paths,
+        // while keeping clone's real Linux UID & isolated data directories.
         val loadedAppInfo = AndroidReflection.getFieldValue(loadedApk, "mApplicationInfo") as ApplicationInfo
+        val genuineAppInfo = sourcePkgInfo.applicationInfo!!
+        loadedAppInfo.packageName = sourcePkg
         loadedAppInfo.sourceDir = sourceInfo.baseApkPath
         loadedAppInfo.publicSourceDir = sourceInfo.baseApkPath
         loadedAppInfo.splitSourceDirs = sourceInfo.splitApkPaths.toTypedArray().takeIf { it.isNotEmpty() }
@@ -217,16 +297,39 @@ class StubApplication : Application() {
         if (sourceInfo.applicationThemeResId != 0) {
             loadedAppInfo.theme = sourceInfo.applicationThemeResId
         }
-        runCatching {
-            val sourceAppInfo = base.packageManager.getApplicationInfo(
-                sourceInfo.packageName,
-                PackageManager.GET_META_DATA,
+        loadedAppInfo.metaData = genuineAppInfo.metaData
+        loadedAppInfo.uid = cloneUid
+        loadedAppInfo.dataDir = cloneBaseAppInfo.dataDir
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            loadedAppInfo.deviceProtectedDataDir = cloneBaseAppInfo.deviceProtectedDataDir
+            AndroidReflection.setFieldValue(
+                loadedAppInfo,
+                "credentialProtectedDataDir",
+                AndroidReflection.getFieldValue(cloneBaseAppInfo, "credentialProtectedDataDir"),
             )
-            loadedAppInfo.metaData = sourceAppInfo.metaData
         }
         StubRuntimeSession.stubApplicationInfo = loadedAppInfo
 
-        // Patch LoadedApk Resources to point to unmodified source APK (+ splits)
+        // Patch LoadedApk package name & register in ActivityThread.mPackages under BOTH clone & source names
+        AndroidReflection.setFieldValue(loadedApk, "mPackageName", sourcePkg)
+        val mPackages = AndroidReflection.getFieldValue(currentActivityThread, "mPackages")
+            as? MutableMap<String, WeakReference<Any>>
+        if (mPackages != null) {
+            mPackages[clonePkg] = WeakReference(loadedApk)
+            mPackages[sourcePkg] = WeakReference(loadedApk)
+        }
+
+        // Patch ActivityThread.mBoundApplication.appInfo so framework reads consistent source package/paths
+        val boundApp = AndroidReflection.getFieldValue(currentActivityThread, "mBoundApplication")
+        if (boundApp != null) {
+            AndroidReflection.setFieldValue(boundApp, "appInfo", loadedAppInfo)
+        }
+
+        // Patch LoadedApk ClassLoader
+        AndroidReflection.setFieldValue(loadedApk, "mClassLoader", activeClassLoader)
+        AndroidReflection.setFieldValue(loadedApk, "mDefaultClassLoader", activeClassLoader)
+
+        // Patch LoadedApk Resources to point to unmodified genuine source APK (+ splits)
         AndroidReflection.setFieldValue(loadedApk, "mResDir", sourceInfo.baseApkPath)
         AndroidReflection.setFieldValue(loadedApk, "mSplitResDirs", loadedAppInfo.splitSourceDirs)
         AndroidReflection.setFieldValue(loadedApk, "mResources", null)
@@ -240,8 +343,42 @@ class StubApplication : Application() {
             getResourcesMethod.invoke(loadedApk, currentActivityThread) as Resources
         }
 
+        // Patch ContextImpl: internal getPackageName() -> sourcePkg, opPackageName & AttributionSource -> clonePkg!
+        AndroidReflection.setFieldValue(base, "mBasePackageName", sourcePkg)
+        AndroidReflection.setFieldValue(base, "mOpPackageName", clonePkg)
+        DualFaceBinderHooks.fixAttributionSourceInPlace(
+            AndroidReflection.getFieldValue(base, "mAttributionSource"),
+            identityContext,
+        )
         AndroidReflection.setFieldValue(base, "mResources", sourceResources)
         AndroidReflection.setFieldValue(base, "mTheme", null)
+
+        // Instantiate source AppComponentFactory (e.g. iJiami s.h.e.l.l.A) if declared
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && !sourceInfo.appComponentFactory.isNullOrBlank()) {
+            runCatching {
+                val factoryClass = activeClassLoader.loadClass(sourceInfo.appComponentFactory)
+                val sourceFactory = factoryClass.getDeclaredConstructor().newInstance() as AppComponentFactory
+                StubRuntimeSession.sourceAppComponentFactory = sourceFactory
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val factoryCl = sourceFactory.instantiateClassLoader(activeClassLoader, loadedAppInfo)
+                    if (factoryCl != activeClassLoader) {
+                        activeClassLoader = factoryCl
+                        StubRuntimeSession.cloneClassLoader = factoryCl
+                        AndroidReflection.setFieldValue(loadedApk, "mClassLoader", factoryCl)
+                        AndroidReflection.setFieldValue(loadedApk, "mDefaultClassLoader", factoryCl)
+                    }
+                }
+                AndroidReflection.setFieldValue(
+                    loadedApk,
+                    "mAppComponentFactory",
+                    DelegatingAppComponentFactory(sourceFactory, stubClassLoader),
+                )
+            }.onFailure {
+                Log.w(TAG, "Source AppComponentFactory ${sourceInfo.appComponentFactory} init warning", it)
+            }
+        }
+
+        Thread.currentThread().contextClassLoader = activeClassLoader
 
         // Hook Instrumentation
         val baseInstrumentation = AndroidReflection.getFieldValue(currentActivityThread, "mInstrumentation")
@@ -259,20 +396,36 @@ class StubApplication : Application() {
     }
 
     @Suppress("UNCHECKED_CAST")
+    @SuppressLint("PrivateApi")
     private fun bootstrapSourceApplication(appClassName: String) {
         val base = attachedBaseContext ?: return
-        val cl = StubRuntimeSession.cloneClassLoader ?: classLoader
-        val realApp = cl.loadClass(appClassName).getDeclaredConstructor().newInstance() as Application
-
-        val attachMethod = AndroidReflection.findMethod(Application::class.java, "attach", Context::class.java)
-            ?: error("Application.attach(Context) not found")
-        attachMethod.invoke(realApp, base)
+        val cl = StubRuntimeSession.activeClassLoader() ?: classLoader
+        val sourceFactory = StubRuntimeSession.sourceAppComponentFactory
+        val realApp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && sourceFactory != null) {
+            runCatching { sourceFactory.instantiateApplication(cl, appClassName) }.getOrNull()
+                ?: (cl.loadClass(appClassName).getDeclaredConstructor().newInstance() as Application)
+        } else {
+            cl.loadClass(appClassName).getDeclaredConstructor().newInstance() as Application
+        }
 
         val activityThreadClass = Class.forName("android.app.ActivityThread")
         val currentActivityThread = AndroidReflection.findMethod(activityThreadClass, "currentActivityThread")!!
             .invoke(null)!!
         val loadedApk = AndroidReflection.getFieldValue(base, "mPackageInfo")
 
+        // Step 1: Call Application.attach(base) -> triggers iJiami s.h.e.l.l.S.attachBaseContext()
+        // which loads libexec.so and decrypts real DEX classes into LoadedApk.mClassLoader.
+        val attachMethod = AndroidReflection.findMethod(Application::class.java, "attach", Context::class.java)
+            ?: error("Application.attach(Context) not found")
+        attachMethod.invoke(realApp, base)
+
+        // Refresh active ClassLoader in case packer replaced LoadedApk.mClassLoader during attachBaseContext
+        StubRuntimeSession.activeClassLoader()?.let { refreshedCl ->
+            StubRuntimeSession.cloneClassLoader = refreshedCl
+            Thread.currentThread().contextClassLoader = refreshedCl
+        }
+
+        // Step 2: Register realApp in LoadedApk & ActivityThread before ContentProviders & onCreate()
         AndroidReflection.setFieldValue(loadedApk, "mApplication", realApp)
         AndroidReflection.setFieldValue(currentActivityThread, "mInitialApplication", realApp)
         AndroidReflection.findMethod(base.javaClass, "setOuterContext", Context::class.java)
@@ -284,8 +437,85 @@ class StubApplication : Application() {
             if (realApp !in allApps) allApps.add(realApp)
         }
 
-        sourceApplication = realApp
+        // Step 3: Initialize in-process source ContentProviders (e.g. androidx.startup.InitializationProvider)
+        installInProcessSourceProviders(base)
+
+        // Step 4: Invoke realApp.onCreate() (for iJiami s.h.e.l.l.S, this delegates to decrypted real Application.onCreate())
         realApp.onCreate()
+
+        // Capture final mInitialApplication (packer may have replaced itself with decrypted Application)
+        val finalApp = AndroidReflection.getFieldValue(currentActivityThread, "mInitialApplication") as? Application
+        StubRuntimeSession.sourceApplication = finalApp ?: realApp
+    }
+
+    private fun installInProcessSourceProviders(base: Context) {
+        val cl = StubRuntimeSession.activeClassLoader() ?: return
+        val identity = StubRuntimeSession.identityContext ?: return
+        val stubAppInfo = StubRuntimeSession.stubApplicationInfo ?: return
+
+        for (rawProvider in StubRuntimeSession.sourceProviders) {
+            // Only initialize providers that belong to the main process (skip remote push/crash sub-processes)
+            val proc = rawProvider.processName
+            if (!proc.isNullOrEmpty() && proc != identity.sourcePackageName && proc.contains(':')) {
+                continue
+            }
+            // Skip FileProvider subclasses (they don't need eager onCreate side effects)
+            if (rawProvider.name.contains("FileProvider", ignoreCase = true)) {
+                continue
+            }
+            runCatching {
+                val providerInstance = cl.loadClass(rawProvider.name)
+                    .getDeclaredConstructor()
+                    .newInstance() as ContentProvider
+                val patchedInfo = ProviderInfo(rawProvider).apply {
+                    packageName = identity.sourcePackageName
+                    applicationInfo = stubAppInfo
+                    authority = rawProvider.authority?.split(';')?.joinToString(";") { auth ->
+                        StubRuntime.resolveProviderAuthority(
+                            authority = auth.trim(),
+                            ownedSourceAuthorities = StubRuntimeSession.sourceOwnedAuthorities,
+                            context = identity,
+                        )
+                    }
+                }
+                providerInstance.attachInfo(base, patchedInfo)
+            }.onFailure {
+                Log.w(TAG, "Optional source provider ${rawProvider.name} init skipped: ${it.message}")
+            }
+        }
+    }
+
+    private class DelegatingAppComponentFactory(
+        private val sourceFactory: AppComponentFactory,
+        private val stubClassLoader: ClassLoader,
+    ) : AppComponentFactory() {
+        override fun instantiateActivity(cl: ClassLoader, className: String, intent: Intent?): android.app.Activity {
+            if (className.startsWith("com.infinitecloner.stub.")) {
+                return stubClassLoader.loadClass(className).getDeclaredConstructor().newInstance() as android.app.Activity
+            }
+            return sourceFactory.instantiateActivity(cl, className, intent)
+        }
+
+        override fun instantiateService(cl: ClassLoader, className: String, intent: Intent?): android.app.Service {
+            if (className.startsWith("com.infinitecloner.stub.")) {
+                return stubClassLoader.loadClass(className).getDeclaredConstructor().newInstance() as android.app.Service
+            }
+            return sourceFactory.instantiateService(cl, className, intent)
+        }
+
+        override fun instantiateReceiver(cl: ClassLoader, className: String, intent: Intent?): android.content.BroadcastReceiver {
+            if (className.startsWith("com.infinitecloner.stub.")) {
+                return stubClassLoader.loadClass(className).getDeclaredConstructor().newInstance() as android.content.BroadcastReceiver
+            }
+            return sourceFactory.instantiateReceiver(cl, className, intent)
+        }
+
+        override fun instantiateProvider(cl: ClassLoader, className: String): ContentProvider {
+            if (className.startsWith("com.infinitecloner.stub.")) {
+                return stubClassLoader.loadClass(className).getDeclaredConstructor().newInstance() as ContentProvider
+            }
+            return sourceFactory.instantiateProvider(cl, className)
+        }
     }
 
     companion object {
