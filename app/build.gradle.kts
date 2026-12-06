@@ -6,8 +6,8 @@ plugins {
 val generatedStubAssetsDir = layout.buildDirectory.dir("generated/stubAssets")
 
 val copyStubTemplateApk by tasks.registering(Copy::class) {
-    dependsOn(":stub-template:assembleDebug")
-    from(project(":stub-template").layout.buildDirectory.file("outputs/apk/debug/stub-template-debug.apk"))
+    dependsOn(":stub-template:assembleRelease")
+    from(project(":stub-template").layout.buildDirectory.file("outputs/apk/release/stub-template-release-unsigned.apk"))
     into(generatedStubAssetsDir)
     rename { "stub_template.apk" }
 }

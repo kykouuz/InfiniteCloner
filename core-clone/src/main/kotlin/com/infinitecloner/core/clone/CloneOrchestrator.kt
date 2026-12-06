@@ -1,5 +1,7 @@
 package com.infinitecloner.core.clone
 
+import com.infinitecloner.core.runtime.CloneSeed
+import com.infinitecloner.core.runtime.CloneSeedCodec
 import java.io.File
 import java.security.MessageDigest
 
@@ -51,13 +53,17 @@ class CloneOrchestrator(
         val outputApk = File(outputDir, "$clonePackageName.apk")
 
         val safeMirroredPermissions = filterSafeMirrorPermissions(sourceApp.requestedPermissions)
-        val seedJson = buildSeedJson(
-            targetPackageName = sourceApp.packageName,
-            sourceDisplayName = sourceApp.displayName,
-            clonePackageName = clonePackageName,
-            cloneDisplayName = cloneDisplayName,
-            slotNumber = slotNumber,
-            sourceVersionCode = sourceApp.versionCode,
+        val seedJson = CloneSeedCodec.encode(
+            CloneSeed(
+                seedVersion = 1,
+                targetPackageName = sourceApp.packageName,
+                sourceDisplayName = sourceApp.displayName,
+                clonePackageName = clonePackageName,
+                cloneDisplayName = cloneDisplayName,
+                slotNumber = slotNumber,
+                sourceVersionCode = sourceApp.versionCode,
+                createdAtEpochMs = System.currentTimeMillis(),
+            ),
         )
 
         CloneApkBuilder.buildSignedCloneApk(
@@ -92,42 +98,6 @@ class CloneOrchestrator(
                     perm.startsWith("com.android.launcher.permission.")
             }
             .distinct()
-    }
-
-    private fun buildSeedJson(
-        targetPackageName: String,
-        sourceDisplayName: String,
-        clonePackageName: String,
-        cloneDisplayName: String,
-        slotNumber: Int,
-        sourceVersionCode: Long,
-    ): String {
-        val now = System.currentTimeMillis()
-        return buildString {
-            append('{')
-            append("\"seedVersion\":1,")
-            append("\"targetPackageName\":\"").append(escapeJson(targetPackageName)).append("\",")
-            append("\"sourceDisplayName\":\"").append(escapeJson(sourceDisplayName)).append("\",")
-            append("\"clonePackageName\":\"").append(escapeJson(clonePackageName)).append("\",")
-            append("\"cloneDisplayName\":\"").append(escapeJson(cloneDisplayName)).append("\",")
-            append("\"slotNumber\":").append(slotNumber).append(',')
-            append("\"sourceVersionCode\":").append(sourceVersionCode).append(',')
-            append("\"createdAtEpochMs\":").append(now)
-            append('}')
-        }
-    }
-
-    private fun escapeJson(value: String): String = buildString(value.length) {
-        for (ch in value) {
-            when (ch) {
-                '\\' -> append("\\\\")
-                '"' -> append("\\\"")
-                '\n' -> append("\\n")
-                '\r' -> append("\\r")
-                '\t' -> append("\\t")
-                else -> append(ch)
-            }
-        }
     }
 
     private fun InstalledSourceApp.allApkFiles(): List<File> =

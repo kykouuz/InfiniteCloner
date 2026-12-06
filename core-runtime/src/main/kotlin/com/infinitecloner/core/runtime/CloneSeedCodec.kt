@@ -1,6 +1,6 @@
 package com.infinitecloner.core.runtime
 
-internal object CloneSeedCodec {
+object CloneSeedCodec {
     fun decode(json: String): CloneSeed {
         val fields = parseFlatJsonObject(json)
         return CloneSeed(

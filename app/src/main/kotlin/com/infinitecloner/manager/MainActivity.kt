@@ -42,7 +42,7 @@ class MainActivity : AppCompatActivity() {
         orchestrator = CloneOrchestrator(
             platformGateway = AndroidPlatformGateway(this),
             storageDir = File(filesDir, "clone_store"),
-            stubTemplateApkProvider = { StubTemplateExtractor.ensureExtracted(this) },
+            stubTemplateApkProvider = { StubTemplateExtractor.extractToPrivateStorage(this) },
         )
 
         tvHeaderSummary = findViewById(R.id.tvHeaderSummary)

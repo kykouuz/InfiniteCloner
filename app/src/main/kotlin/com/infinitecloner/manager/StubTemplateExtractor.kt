@@ -6,7 +6,7 @@ import java.io.File
 internal object StubTemplateExtractor {
     private const val ASSET_NAME = "stub_template.apk"
 
-    fun ensureExtracted(context: Context): File {
+    fun extractToPrivateStorage(context: Context): File {
         val dir = File(context.filesDir, "template").apply { mkdirs() }
         val targetFile = File(dir, ASSET_NAME)
         val tempFile = File(dir, "$ASSET_NAME.tmp")

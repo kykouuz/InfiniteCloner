@@ -35,12 +35,15 @@ internal object CloneIntentRewriter {
         if (!isSourceOrClonePkg) return intent
         if (component.className in STUB_MANIFEST_ACTIVITIES) return intent
 
-        val targetClassName = resolveFullClassName(targetPkg, component.className)
-        val activityInfo = StubRuntimeSession.sourceActivities[targetClassName]
+        val rawTargetClassName = resolveFullClassName(targetPkg, component.className)
+        val rawInfo = StubRuntimeSession.sourceActivities[rawTargetClassName]
+        val resolvedClassName = rawInfo?.targetActivity?.let { resolveFullClassName(targetPkg, it) }
+            ?: rawTargetClassName
+        val activityInfo = StubRuntimeSession.sourceActivities[resolvedClassName] ?: rawInfo
         val proxyClassName = selectProxyActivityClass(activityInfo?.launchMode ?: ActivityInfo.LAUNCH_MULTIPLE)
 
         val cleanTarget = Intent(intent).apply {
-            setComponent(ComponentName(clonePkg, targetClassName))
+            setComponent(ComponentName(clonePkg, resolvedClassName))
         }
         return Intent().apply {
             setClassName(clonePkg, proxyClassName)
@@ -101,21 +104,16 @@ internal class CloneInstrumentation(
         intent: Intent,
         requestCode: Int,
         options: Bundle?,
-    ): ActivityResult? {
-        val rewritten = CloneIntentRewriter.wrapIfNeeded(intent)
-        val method = AndroidReflection.findMethod(
-            base.javaClass,
-            "execStartActivity",
-            Context::class.java,
-            IBinder::class.java,
-            IBinder::class.java,
-            Activity::class.java,
-            Intent::class.java,
-            Int::class.javaPrimitiveType!!,
-            Bundle::class.java,
-        ) ?: error("Instrumentation.execStartActivity(Activity) not found")
-        return method.invoke(base, who, contextThread, token, target, rewritten, requestCode, options) as? ActivityResult
-    }
+    ): ActivityResult? = invokeBaseExecStartActivity(
+        who = who,
+        contextThread = contextThread,
+        token = token,
+        targetType = Activity::class.java,
+        target = target,
+        intent = intent,
+        requestCode = requestCode,
+        options = options,
+    )
 
     @Suppress("unused")
     fun execStartActivity(
@@ -123,6 +121,26 @@ internal class CloneInstrumentation(
         contextThread: IBinder,
         token: IBinder?,
         target: String?,
+        intent: Intent,
+        requestCode: Int,
+        options: Bundle?,
+    ): ActivityResult? = invokeBaseExecStartActivity(
+        who = who,
+        contextThread = contextThread,
+        token = token,
+        targetType = String::class.java,
+        target = target,
+        intent = intent,
+        requestCode = requestCode,
+        options = options,
+    )
+
+    private fun invokeBaseExecStartActivity(
+        who: Context,
+        contextThread: IBinder,
+        token: IBinder?,
+        targetType: Class<*>,
+        target: Any?,
         intent: Intent,
         requestCode: Int,
         options: Bundle?,
@@ -134,11 +152,11 @@ internal class CloneInstrumentation(
             Context::class.java,
             IBinder::class.java,
             IBinder::class.java,
-            String::class.java,
+            targetType,
             Intent::class.java,
             Int::class.javaPrimitiveType!!,
             Bundle::class.java,
-        ) ?: error("Instrumentation.execStartActivity(String) not found")
+        ) ?: error("Instrumentation.execStartActivity(${targetType.simpleName}) not found")
         return method.invoke(base, who, contextThread, token, target, rewritten, requestCode, options) as? ActivityResult
     }
 

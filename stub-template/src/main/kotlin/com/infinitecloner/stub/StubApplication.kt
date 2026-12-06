@@ -23,7 +23,6 @@ class StubApplication : Application() {
         super.attachBaseContext(base)
         attachedBaseContext = base
         StubRuntimeSession.clonePackageName = base.packageName
-        StubRuntimeSession.privateFilesDir = base.filesDir
 
         installGlobalCrashHandler(base)
 
@@ -38,17 +37,12 @@ class StubApplication : Application() {
                 sourceAppProbe = { targetPkg -> probeSourceApp(base, targetPkg) },
             )
         } catch (t: Throwable) {
-            val crash = StubRuntime.recordCrash(
-                privateStorageDir = base.filesDir,
-                threadName = Thread.currentThread().name,
-                throwable = t,
-                clonePackageName = base.packageName,
-                targetPackageName = StubRuntimeSession.targetPackageName,
-            )
-            BootstrapDecision.ShowStartupError(
+            recordStartupFailure(
+                storageDir = base.filesDir,
+                clonePackage = base.packageName,
+                targetPackage = StubRuntimeSession.targetPackageName,
                 title = "分身启动初始化异常",
-                sanitizedSummary = crash.sanitizedSummary,
-                crashLogFile = crash.logFile,
+                throwable = t,
             )
         }
 
@@ -60,17 +54,12 @@ class StubApplication : Application() {
                 prepareSourceRuntimeEnvironment(base, decision.sourceInfo)
             } catch (t: Throwable) {
                 Log.e(TAG, "Failed preparing dynamic source runtime", t)
-                val crash = StubRuntime.recordCrash(
-                    privateStorageDir = base.filesDir,
-                    threadName = Thread.currentThread().name,
-                    throwable = t,
-                    clonePackageName = base.packageName,
-                    targetPackageName = decision.seed.targetPackageName,
-                )
-                StubRuntimeSession.decision = BootstrapDecision.ShowStartupError(
+                StubRuntimeSession.decision = recordStartupFailure(
+                    storageDir = base.filesDir,
+                    clonePackage = base.packageName,
+                    targetPackage = decision.seed.targetPackageName,
                     title = "源应用动态加载失败",
-                    sanitizedSummary = crash.sanitizedSummary,
-                    crashLogFile = crash.logFile,
+                    throwable = t,
                 )
             }
         } else if (decision is BootstrapDecision.ShowRecoveryGuide) {
@@ -89,20 +78,36 @@ class StubApplication : Application() {
                 bootstrapSourceApplication(appClassName)
             } catch (t: Throwable) {
                 Log.e(TAG, "Source Application.onCreate failed", t)
-                val crash = StubRuntime.recordCrash(
-                    privateStorageDir = filesDir,
-                    threadName = Thread.currentThread().name,
-                    throwable = t,
-                    clonePackageName = packageName,
-                    targetPackageName = decision.seed.targetPackageName,
-                )
-                StubRuntimeSession.decision = BootstrapDecision.ShowStartupError(
+                StubRuntimeSession.decision = recordStartupFailure(
+                    storageDir = filesDir,
+                    clonePackage = packageName,
+                    targetPackage = decision.seed.targetPackageName,
                     title = "源应用初始化异常",
-                    sanitizedSummary = crash.sanitizedSummary,
-                    crashLogFile = crash.logFile,
+                    throwable = t,
                 )
             }
         }
+    }
+
+    private fun recordStartupFailure(
+        storageDir: File,
+        clonePackage: String,
+        targetPackage: String?,
+        title: String,
+        throwable: Throwable,
+    ): BootstrapDecision.ShowStartupError {
+        val crash = StubRuntime.recordCrash(
+            privateStorageDir = storageDir,
+            threadName = Thread.currentThread().name,
+            throwable = throwable,
+            clonePackageName = clonePackage,
+            targetPackageName = targetPackage,
+        )
+        return BootstrapDecision.ShowStartupError(
+            title = title,
+            sanitizedSummary = crash.sanitizedSummary,
+            crashLogFile = crash.logFile,
+        )
     }
 
     private fun installGlobalCrashHandler(base: Context) {
@@ -143,23 +148,24 @@ class StubApplication : Application() {
         StubRuntimeSession.sourceActivities = activitiesMap
         StubRuntimeSession.sourceApplicationTheme = appInfo.theme
 
-        val launcherActivity = pm.getLaunchIntentForPackage(targetPackageName)?.component?.className
-            ?: pkgInfo.activities?.firstOrNull()?.name
-
-        val versionCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            pkgInfo.longVersionCode
-        } else {
-            pkgInfo.versionCode.toLong()
-        }
+        val launchIntent = pm.getLaunchIntentForPackage(targetPackageName)
+        val resolvedLaunchActivity = launchIntent?.let { intent ->
+            val resolvedInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.resolveActivity(intent, PackageManager.ResolveInfoFlags.of(0L))?.activityInfo
+            } else {
+                pm.resolveActivity(intent, 0)?.activityInfo
+            }
+            resolvedInfo?.targetActivity ?: resolvedInfo?.name ?: intent.component?.className
+        } ?: pkgInfo.activities?.firstOrNull()?.let { it.targetActivity ?: it.name }
 
         return SourceAppRuntimeInfo(
             packageName = targetPackageName,
-            versionCode = versionCode,
+            versionCode = pkgInfo.longVersionCode,
             baseApkPath = appInfo.sourceDir,
             splitApkPaths = appInfo.splitSourceDirs?.toList().orEmpty(),
             nativeLibraryDir = appInfo.nativeLibraryDir,
             applicationClassName = appInfo.className,
-            launcherActivityName = launcherActivity,
+            launcherActivityName = resolvedLaunchActivity,
             applicationThemeResId = appInfo.theme,
         )
     }
@@ -167,16 +173,21 @@ class StubApplication : Application() {
     private fun prepareSourceRuntimeEnvironment(base: Context, sourceInfo: SourceAppRuntimeInfo) {
         HiddenApiBypass.addHiddenApiExemptions("")
 
-        val allApkPaths = buildList {
+        val apkList = buildList {
             add(sourceInfo.baseApkPath)
             addAll(sourceInfo.splitApkPaths)
+        }
+        val allApkPaths = apkList.joinToString(File.pathSeparator)
+        val librarySearchPaths = buildList {
+            sourceInfo.nativeLibraryDir?.takeIf { it.isNotBlank() }?.let { add(it) }
+            apkList.forEach { apkPath -> add("$apkPath!/lib/arm64-v8a") }
         }.joinToString(File.pathSeparator)
 
         val stubClassLoader = base.classLoader
         val bootClassLoader = ClassLoader.getSystemClassLoader().parent ?: stubClassLoader.parent!!
         val cloneClassLoader = CloneClassLoader(
             sourceDexPath = allApkPaths,
-            sourceLibrarySearchPath = sourceInfo.nativeLibraryDir,
+            sourceLibrarySearchPath = librarySearchPaths,
             stubClassLoader = stubClassLoader,
             bootClassLoader = bootClassLoader,
         )

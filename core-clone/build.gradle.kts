@@ -16,6 +16,7 @@ kotlin {
 }
 
 dependencies {
+    implementation(project(":core-runtime"))
     implementation("com.android.tools.build:apksig:8.7.2")
     implementation("org.bouncycastle:bcpkix-jdk18on:1.77")
     implementation("org.bouncycastle:bcprov-jdk18on:1.77")

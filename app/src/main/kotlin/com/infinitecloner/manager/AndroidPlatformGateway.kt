@@ -32,17 +32,12 @@ class AndroidPlatformGateway(
             val isSystem = (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0 || !hasLaunchIntent
 
             val label = runCatching { appInfo.loadLabel(pm).toString() }.getOrDefault(pkgInfo.packageName)
-            val versionCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                pkgInfo.longVersionCode
-            } else {
-                pkgInfo.versionCode.toLong()
-            }
 
             InstalledSourceApp(
                 packageName = pkgInfo.packageName,
                 displayName = label,
                 versionName = pkgInfo.versionName ?: "",
-                versionCode = versionCode,
+                versionCode = pkgInfo.longVersionCode,
                 baseApkPath = File(sourceDir),
                 splitApkPaths = appInfo.splitSourceDirs?.map(::File).orEmpty(),
                 requestedPermissions = pkgInfo.requestedPermissions?.toList().orEmpty(),
@@ -53,7 +48,7 @@ class AndroidPlatformGateway(
 
     override fun requestInstallApk(apkFile: File, clonePackageName: String): Boolean {
         if (!apkFile.isFile) return false
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !context.packageManager.canRequestPackageInstalls()) {
+        if (!context.packageManager.canRequestPackageInstalls()) {
             val permissionIntent = Intent(
                 Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                 Uri.parse("package:${context.packageName}"),
