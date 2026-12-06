@@ -35,6 +35,10 @@ class StubApplication : Application() {
         attachedBaseContext = base
         StubRuntimeSession.clonePackageName = base.packageName
 
+        if (isDiagnosticsProcess()) {
+            return
+        }
+
         installGlobalCrashHandler(base)
 
         val seedJson = runCatching {
@@ -82,6 +86,7 @@ class StubApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        if (isDiagnosticsProcess()) return
         val decision = StubRuntimeSession.decision
         if (decision !is BootstrapDecision.LaunchSourceApp) return
 
@@ -575,8 +580,14 @@ class StubApplication : Application() {
             instantiateStubOr(className) { sourceFactory.instantiateProvider(cl, className) }
     }
 
+    private fun isDiagnosticsProcess(): Boolean {
+        return runCatching { Application.getProcessName().endsWith(DIAGNOSTICS_PROCESS_SUFFIX) }
+            .getOrDefault(false)
+    }
+
     companion object {
         private const val TAG = "StubApplication"
         private const val CLONE_SEED_ASSET = "ic_clone_seed.json"
+        private const val DIAGNOSTICS_PROCESS_SUFFIX = ":diagnostics"
     }
 }

@@ -75,6 +75,14 @@ object StubRuntime {
         return CrashLogStore.readLatest(privateStorageDir)
     }
 
+    fun readLatestCrashSnapshot(privateStorageDir: File): CrashSummarySnapshot? {
+        return CrashLogStore.readLatestSnapshot(privateStorageDir)
+    }
+
+    fun sanitizeDiagnosticText(raw: String): String {
+        return CrashLogStore.sanitize(raw)
+    }
+
     fun resolveStoragePath(path: String, context: CloneStoragePolicyContext): PathResolution {
         return PathRedirectionPolicy.resolve(path, context)
     }

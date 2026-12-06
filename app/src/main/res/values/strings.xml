@@ -32,4 +32,23 @@
     <string name="edit_remark_hint">输入新备注（留空将恢复默认“源应用名 #槽位”）</string>
     <string name="edit_remark_notice">将以同一本机独享签名免卸载原地覆盖安装，完整保留原有本地登录数据与虚拟设备档案。</string>
     <string name="confirm_save_remark">无损覆盖生效</string>
+    <string name="header_action_diagnostics">诊断</string>
+    <string name="header_action_settings">设置</string>
+    <string name="action_back">返回</string>
+    <string name="settings_title">签名密钥与设置</string>
+    <string name="settings_subtitle">本机独享持久化签名密钥备份与导入恢复</string>
+    <string name="settings_key_card_title">当前本机独享签名密钥</string>
+    <string name="settings_copy_fingerprint">复制 SHA-256 指纹</string>
+    <string name="settings_backup_section_title">密钥导出备份与导入恢复</string>
+    <string name="settings_export_button">导出加密备份文件</string>
+    <string name="settings_import_button">从备份文件导入恢复</string>
+    <string name="settings_open_diagnostics">查看崩溃与环境诊断摘要</string>
+    <string name="settings_backup_guidance">为什么要备份本机独享签名密钥？\n• 每个分身实例都由当前本机独享随机密钥签名，避免与其他用户共用固定证书特征。\n• 如果后续卸载并重装分身管理器，导入此前导出的加密备份文件，即可立刻恢复对手机内既有分身实例执行免卸载无损覆盖升级与修改备注的能力。\n• 备份文件使用 PBKDF2 + AES-256-GCM 口令加密保护；导入损坏文件或输入错误口令时会自动拦截并完整保留当前有效密钥。</string>
+    <string name="diagnostics_title">崩溃与环境诊断</string>
+    <string name="diagnostics_subtitle">汇总脱敏环境信息与分身实例异常摘要（不含账号密码等隐私）</string>
+    <string name="diagnostics_refresh">刷新</string>
+    <string name="diagnostics_copy_button">一键复制脱敏诊断摘要</string>
+    <string name="diagnostics_env_section_title">运行环境与签名概览</string>
+    <string name="diagnostics_crashes_section_title">分身实例异常摘要</string>
+    <string name="diagnostics_raw_preview_title">完整脱敏排查文本预览</string>
 </resources>

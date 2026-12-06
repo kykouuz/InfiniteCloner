@@ -4,6 +4,7 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
+import android.content.pm.PackageInfo
 import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
@@ -12,10 +13,13 @@ import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import androidx.core.content.FileProvider
+import com.infinitecloner.core.clone.CloneCrashLogPayload
+import com.infinitecloner.core.clone.CloneOrchestrator
 import com.infinitecloner.core.clone.ClonePlatformGateway
 import com.infinitecloner.core.clone.InstalledSourceApp
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -26,7 +30,9 @@ class AndroidPlatformGateway(
     @Suppress("DEPRECATION")
     override fun listInstalledApps(): List<InstalledSourceApp> {
         val pm = context.packageManager
-        val flags = PackageManager.GET_PERMISSIONS or PackageManager.GET_SERVICES
+        val flags = PackageManager.GET_PERMISSIONS or
+            PackageManager.GET_SERVICES or
+            PackageManager.GET_SIGNING_CERTIFICATES
         val packages = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             pm.getInstalledPackages(PackageManager.PackageInfoFlags.of(flags.toLong()))
         } else {
@@ -48,6 +54,11 @@ class AndroidPlatformGateway(
             } else {
                 0
             }
+            val certSha256 = if (pkgInfo.packageName.startsWith(CloneOrchestrator.CLONE_PACKAGE_PREFIX)) {
+                extractSigningCertSha256(pkgInfo)
+            } else {
+                null
+            }
 
             InstalledSourceApp(
                 packageName = pkgInfo.packageName,
@@ -59,6 +70,7 @@ class AndroidPlatformGateway(
                 requestedPermissions = pkgInfo.requestedPermissions?.toList().orEmpty(),
                 foregroundServiceTypes = fgsMask,
                 isSystemApp = isSystem,
+                signingCertificateSha256 = certSha256,
             )
         }
     }
@@ -134,6 +146,38 @@ class AndroidPlatformGateway(
 
     override fun openKeepAliveSettings(packageName: String): Boolean {
         return OriginOsSettingsNavigator.openCloneKeepAliveSettings(context, packageName)
+    }
+
+    override fun readCloneCrashSummary(clonePackageName: String): CloneCrashLogPayload? {
+        if (!clonePackageName.startsWith(CloneOrchestrator.CLONE_PACKAGE_PREFIX)) return null
+        return runCatching {
+            val uri = Uri.parse("content://$clonePackageName.bootstrap")
+            val bundle = context.contentResolver.call(uri, PROVIDER_METHOD_READ_LATEST_CRASH, null, null)
+                ?: return null
+            if (!bundle.getBoolean(PROVIDER_EXTRA_HAS_CRASH, false)) return null
+            val summary = bundle.getString(PROVIDER_EXTRA_SANITIZED_SUMMARY)
+                ?.takeIf { it.isNotBlank() }
+                ?: return null
+            val recordedAt = bundle.getLong(PROVIDER_EXTRA_RECORDED_AT_MS, 0L).takeIf { it > 0L }
+            CloneCrashLogPayload(
+                rawSummary = summary,
+                recordedAtEpochMs = recordedAt,
+            )
+        }.getOrNull()
+    }
+
+    private fun extractSigningCertSha256(pkgInfo: PackageInfo): String? {
+        val signingInfo = pkgInfo.signingInfo ?: return null
+        val signer = if (signingInfo.hasMultipleSigners()) {
+            signingInfo.apkContentsSigners?.firstOrNull()
+        } else {
+            signingInfo.signingCertificateHistory?.lastOrNull()
+                ?: signingInfo.apkContentsSigners?.firstOrNull()
+        } ?: return null
+        return runCatching {
+            val digest = MessageDigest.getInstance("SHA-256").digest(signer.toByteArray())
+            digest.joinToString("") { "%02x".format(it) }
+        }.getOrNull()
     }
 
     private fun uninstallViaPackageInstaller(packageName: String): Boolean {
@@ -228,6 +272,10 @@ class AndroidPlatformGateway(
     companion object {
         private const val ICON_RENDER_SIZE = 192
         private const val USER_INSTALL_TIMEOUT_SECONDS = 180L
+        private const val PROVIDER_METHOD_READ_LATEST_CRASH = "read_latest_crash"
+        private const val PROVIDER_EXTRA_HAS_CRASH = "has_crash"
+        private const val PROVIDER_EXTRA_SANITIZED_SUMMARY = "sanitized_summary"
+        private const val PROVIDER_EXTRA_RECORDED_AT_MS = "recorded_at_ms"
         private val requestCodeSeq = AtomicInteger(2000)
     }
 }

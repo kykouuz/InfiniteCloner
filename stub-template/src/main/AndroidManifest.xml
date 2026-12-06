@@ -98,7 +98,8 @@
         <provider
             android:name="com.infinitecloner.stub.StubBootstrapProvider"
             android:authorities="com.infinitecloner.stub.template.bootstrap"
-            android:exported="false" />
+            android:exported="true"
+            android:process=":diagnostics" />
 
         <provider
             android:name="com.infinitecloner.stub.StubProxyProvider"

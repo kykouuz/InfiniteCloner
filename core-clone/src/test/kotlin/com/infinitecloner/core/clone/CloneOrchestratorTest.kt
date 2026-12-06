@@ -1,6 +1,7 @@
 package com.infinitecloner.core.clone
 
 import com.android.apksig.ApkVerifier
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -1483,6 +1484,327 @@ class CloneOrchestratorTest {
         return out.toByteArray()
     }
 
+    @Test
+    fun exportsEncryptedSigningKeyBackupRestoresAfterManagerReinstallAndMatchesOriginalCertificateViaApksig() {
+        val sourceApk = createDummyApk("ulearning_backup_test.apk", entries = listOf("classes.dex"))
+        val stubFixture = loadStubTemplateFixture()
+        val gateway = FakeClonePlatformGateway(
+            apps = listOf(
+                InstalledSourceApp(
+                    packageName = "cn.ulearning.yxy",
+                    displayName = "优学院",
+                    versionName = "3.0.0",
+                    versionCode = 300L,
+                    baseApkPath = sourceApk,
+                    requestedPermissions = listOf("android.permission.INTERNET"),
+                ),
+            ),
+            autoRegisterInstalledClones = true,
+        )
+
+        val originalStorage = tempFolder.newFolder("manager_before_reinstall")
+        val originalManager = CloneOrchestrator(
+            platformGateway = gateway,
+            storageDir = originalStorage,
+            stubTemplateApkProvider = { stubFixture },
+        )
+
+        val originalSummary = originalManager.signingKeySummary()
+        assertEquals(originalManager.signingCertificateSha256(), originalSummary.sha256Fingerprint)
+        assertTrue(
+            "Formatted fingerprint must be colon-separated uppercase hex",
+            originalSummary.formattedSha256Fingerprint.matches(Regex("^([0-9A-F]{2}:){31}[0-9A-F]{2}$")),
+        )
+        assertTrue(originalSummary.subjectDn.contains("InfiniteCloner"))
+        assertTrue(originalSummary.notAfterEpochMs > originalSummary.notBeforeEpochMs)
+
+        // Blank or too-short passphrase must be rejected with clear Chinese message
+        val emptyExport = originalManager.exportSigningKeyBackup("")
+        assertFalse(emptyExport.succeeded)
+        assertEquals(SigningKeyBackupError.EMPTY_PASSPHRASE, emptyExport.errorCode)
+        assertTrue(emptyExport.errorMessage!!.contains("口令"))
+
+        val weakExport = originalManager.exportSigningKeyBackup("123")
+        assertFalse(weakExport.succeeded)
+        assertEquals(SigningKeyBackupError.WEAK_PASSPHRASE, weakExport.errorCode)
+        assertTrue(weakExport.errorMessage!!.contains("4"))
+
+        // Create original clone APK signed with Manager A's device key
+        val originalClone = originalManager.createClone(sourcePackageName = "cn.ulearning.yxy", slotNumber = 1)
+        val originalVerify = ApkVerifier.Builder(originalClone.apkFile)
+            .setMinCheckedPlatformVersion(24)
+            .setMaxCheckedPlatformVersion(35)
+            .build()
+            .verify()
+        assertTrue("Original clone APK must verify: ${originalVerify.errors}", originalVerify.isVerified)
+        val originalCert = originalVerify.signerCertificates.single()
+
+        // Export encrypted backup
+        val exportResult = originalManager.exportSigningKeyBackup("CampusBackup#2026")
+        assertTrue("Export must succeed: ${exportResult.errorMessage}", exportResult.succeeded)
+        val backupBytes = requireNotNull(exportResult.backupBytes)
+        assertEquals(originalSummary.sha256Fingerprint, exportResult.sha256Fingerprint)
+        assertTrue(exportResult.suggestedFileName!!.endsWith(".ickb"))
+        assertFalse(
+            "Encrypted backup must not contain raw certificate bytes in plaintext",
+            backupBytes.decodeToString().contains(originalSummary.sha256Fingerprint),
+        )
+
+        // Simulate reinstalling manager on clean private storage -> generates a different random key
+        val reinstalledStorage = tempFolder.newFolder("manager_after_reinstall")
+        val reinstalledManager = CloneOrchestrator(
+            platformGateway = gateway,
+            storageDir = reinstalledStorage,
+            stubTemplateApkProvider = { stubFixture },
+        )
+        val mainActivitySiblingInstance = CloneOrchestrator(
+            platformGateway = gateway,
+            storageDir = reinstalledStorage,
+            stubTemplateApkProvider = { stubFixture },
+        )
+        val freshKeyBeforeImport = reinstalledManager.signingCertificateSha256()
+        assertEquals(freshKeyBeforeImport, mainActivitySiblingInstance.signingCertificateSha256())
+        assertNotEquals(originalSummary.sha256Fingerprint, freshKeyBeforeImport)
+
+        // Import backed-up key into reinstalled manager
+        val importResult = reinstalledManager.importSigningKeyBackup(backupBytes, "CampusBackup#2026")
+        assertTrue("Import must succeed: ${importResult.errorMessage}", importResult.succeeded)
+        assertEquals(freshKeyBeforeImport, importResult.previousSha256Fingerprint)
+        assertEquals(originalSummary.sha256Fingerprint, importResult.activeSha256Fingerprint)
+        assertTrue(importResult.keyChanged)
+        assertEquals(originalSummary.sha256Fingerprint, reinstalledManager.signingCertificateSha256())
+        assertEquals(
+            "Other in-process CloneOrchestrator instances (e.g. MainActivity) must immediately observe restored key",
+            originalSummary.sha256Fingerprint,
+            mainActivitySiblingInstance.signingCertificateSha256(),
+        )
+
+        // Persists across subsequent cold restarts of reinstalled manager
+        val restartedManager = CloneOrchestrator(
+            platformGateway = gateway,
+            storageDir = reinstalledStorage,
+            stubTemplateApkProvider = { stubFixture },
+        )
+        assertEquals(originalSummary.sha256Fingerprint, restartedManager.signingCertificateSha256())
+
+        // Rebuilding existing clone (e.g., lossless remark update) uses exact same signing cert under apksig Android 15
+        val rebuiltClone = restartedManager.updateCloneRemark(
+            clonePackageName = originalClone.clonePackageName,
+            newRemark = "重装恢复后无损改名",
+        )
+        assertTrue("Rebuilt clone update must succeed: ${rebuiltClone.errorMessage}", rebuiltClone.succeeded)
+        val rebuiltApk = requireNotNull(rebuiltClone.apkFile)
+        val rebuiltVerify = ApkVerifier.Builder(rebuiltApk)
+            .setMinCheckedPlatformVersion(24)
+            .setMaxCheckedPlatformVersion(35)
+            .build()
+            .verify()
+        assertTrue("Rebuilt APK must pass Android 15 apksig verification: ${rebuiltVerify.errors}", rebuiltVerify.isVerified)
+        assertTrue(rebuiltVerify.isVerifiedUsingV2Scheme)
+        assertTrue(rebuiltVerify.isVerifiedUsingV3Scheme)
+        val rebuiltCert = rebuiltVerify.signerCertificates.single()
+        assertArrayEquals(
+            "Restored signing key must produce byte-for-byte identical signing certificate for lossless overlay install",
+            originalCert.encoded,
+            rebuiltCert.encoded,
+        )
+        assertEquals(originalSummary.sha256Fingerprint, sha256Hex(rebuiltCert.encoded))
+    }
+
+    @Test
+    fun rejectsCorruptedBackupFilesAndWrongPassphraseWithoutOverwritingActiveSigningKey() {
+        val sourceApk = createDummyApk("sport_guard_test.apk", entries = listOf("classes.dex"))
+        val stubFixture = loadStubTemplateFixture()
+        val gateway = FakeClonePlatformGateway(
+            apps = listOf(
+                InstalledSourceApp(
+                    packageName = "com.zjwh.android_wh_physicalfitness",
+                    displayName = "运动世界",
+                    versionName = "4.0.0",
+                    versionCode = 400L,
+                    baseApkPath = sourceApk,
+                ),
+            ),
+        )
+
+        val storageA = tempFolder.newFolder("manager_active_key")
+        val storageB = tempFolder.newFolder("manager_other_backup")
+        val activeManager = CloneOrchestrator(
+            platformGateway = gateway,
+            storageDir = storageA,
+            stubTemplateApkProvider = { stubFixture },
+        )
+        val otherManager = CloneOrchestrator(
+            platformGateway = gateway,
+            storageDir = storageB,
+            stubTemplateApkProvider = { stubFixture },
+        )
+
+        val activeFingerprint = activeManager.signingCertificateSha256()
+        val beforeClone = activeManager.createClone("com.zjwh.android_wh_physicalfitness", slotNumber = 1)
+        val beforeCertEncoded = ApkVerifier.Builder(beforeClone.apkFile)
+            .setMinCheckedPlatformVersion(24)
+            .setMaxCheckedPlatformVersion(35)
+            .build()
+            .verify()
+            .signerCertificates
+            .single()
+            .encoded
+
+        val otherBackupBytes = requireNotNull(otherManager.exportSigningKeyBackup("CorrectPass!99").backupBytes)
+
+        // 1. Blank passphrase
+        val blankPassRes = activeManager.importSigningKeyBackup(otherBackupBytes, "   ")
+        assertFalse(blankPassRes.succeeded)
+        assertEquals(SigningKeyBackupError.EMPTY_PASSPHRASE, blankPassRes.errorCode)
+        assertEquals(activeFingerprint, blankPassRes.activeSha256Fingerprint)
+        assertTrue(blankPassRes.errorMessage!!.contains("口令"))
+
+        // 2. Wrong passphrase
+        val wrongPassRes = activeManager.importSigningKeyBackup(otherBackupBytes, "WrongPass!00")
+        assertFalse(wrongPassRes.succeeded)
+        assertEquals(SigningKeyBackupError.WRONG_PASSPHRASE_OR_CORRUPTED, wrongPassRes.errorCode)
+        assertEquals(activeFingerprint, wrongPassRes.activeSha256Fingerprint)
+        assertTrue(wrongPassRes.errorMessage!!.contains("口令错误"))
+
+        // 3. Empty / random non-backup file
+        val garbageRes = activeManager.importSigningKeyBackup("plain text not a key backup".toByteArray(), "CorrectPass!99")
+        assertFalse(garbageRes.succeeded)
+        assertEquals(SigningKeyBackupError.INVALID_FORMAT, garbageRes.errorCode)
+        assertEquals(activeFingerprint, garbageRes.activeSha256Fingerprint)
+        assertTrue(garbageRes.errorMessage!!.contains("无效"))
+
+        // 4. Truncated backup file
+        val truncatedRes = activeManager.importSigningKeyBackup(otherBackupBytes.copyOf(24), "CorrectPass!99")
+        assertFalse(truncatedRes.succeeded)
+        assertEquals(SigningKeyBackupError.INVALID_FORMAT, truncatedRes.errorCode)
+        assertEquals(activeFingerprint, truncatedRes.activeSha256Fingerprint)
+
+        // 5. Tampered ciphertext (flip last byte)
+        val tamperedCipher = otherBackupBytes.copyOf().also { it[it.lastIndex] = (it[it.lastIndex].toInt() xor 0x01).toByte() }
+        val tamperedCipherRes = activeManager.importSigningKeyBackup(tamperedCipher, "CorrectPass!99")
+        assertFalse(tamperedCipherRes.succeeded)
+        assertEquals(SigningKeyBackupError.WRONG_PASSPHRASE_OR_CORRUPTED, tamperedCipherRes.errorCode)
+        assertEquals(activeFingerprint, tamperedCipherRes.activeSha256Fingerprint)
+
+        // 6. Tampered header salt/AAD byte
+        val tamperedHeader = otherBackupBytes.copyOf().also { it[15] = (it[15].toInt() xor 0x80).toByte() }
+        val tamperedHeaderRes = activeManager.importSigningKeyBackup(tamperedHeader, "CorrectPass!99")
+        assertFalse(tamperedHeaderRes.succeeded)
+        assertEquals(SigningKeyBackupError.WRONG_PASSPHRASE_OR_CORRUPTED, tamperedHeaderRes.errorCode)
+        assertEquals(activeFingerprint, tamperedHeaderRes.activeSha256Fingerprint)
+
+        // Active signing key on disk and in memory must remain 100% intact
+        assertEquals(activeFingerprint, activeManager.signingCertificateSha256())
+        val reopenedManager = CloneOrchestrator(
+            platformGateway = gateway,
+            storageDir = storageA,
+            stubTemplateApkProvider = { stubFixture },
+        )
+        assertEquals(activeFingerprint, reopenedManager.signingCertificateSha256())
+        val afterClone = reopenedManager.createClone("com.zjwh.android_wh_physicalfitness", slotNumber = 2)
+        val afterVerify = ApkVerifier.Builder(afterClone.apkFile)
+            .setMinCheckedPlatformVersion(24)
+            .setMaxCheckedPlatformVersion(35)
+            .build()
+            .verify()
+        assertTrue(afterVerify.isVerified)
+        assertArrayEquals(beforeCertEncoded, afterVerify.signerCertificates.single().encoded)
+    }
+
+    @Test
+    fun collectsSanitizedCrashDiagnosticsAndKeyCompatibilityWithoutLeakingSecrets() {
+        val sourceApk = createDummyApk("ulearning_diag.apk", entries = listOf("classes.dex"))
+        val stubFixture = loadStubTemplateFixture()
+        val gateway = FakeClonePlatformGateway(
+            apps = listOf(
+                InstalledSourceApp(
+                    packageName = "cn.ulearning.yxy",
+                    displayName = "优学院",
+                    versionName = "3.2.0",
+                    versionCode = 320L,
+                    baseApkPath = sourceApk,
+                ),
+            ),
+            autoRegisterInstalledClones = true,
+        )
+
+        val manager = CloneOrchestrator(
+            platformGateway = gateway,
+            storageDir = tempFolder.newFolder("diag_manager"),
+            stubTemplateApkProvider = { stubFixture },
+        )
+        val otherManager = CloneOrchestrator(
+            platformGateway = gateway,
+            storageDir = tempFolder.newFolder("diag_other_manager"),
+            stubTemplateApkProvider = { stubFixture },
+        )
+
+        val matchingClone = manager.createClone("cn.ulearning.yxy", slotNumber = 1, remark = "主号")
+        val mismatchedClone = otherManager.createClone("cn.ulearning.yxy", slotNumber = 2, remark = "旧签名分身")
+
+        gateway.setCloneCrashLog(
+            clonePackageName = matchingClone.clonePackageName,
+            payload = CloneCrashLogPayload(
+                rawSummary = """
+                    === InfiniteCloner Crash Summary ===
+                    exception=java.lang.UnsatisfiedLinkError: dlopen failed for libijm.so
+                    debug={"password":"TopSecretLogin#8","accessToken":"tok_live_secret_777"}
+                    Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.sig12345678
+                    user=13800138000 email=student@univ.edu.cn oaid=deadbeef00112233deadbeef00112233
+                """.trimIndent(),
+                recordedAtEpochMs = 1_760_000_000_000L,
+            ),
+        )
+
+        val compat = manager.inspectSigningKeyCompatibility()
+        assertEquals(2, compat.totalInstalledClones)
+        assertEquals(1, compat.matchingSignatureCloneCount)
+        assertEquals(listOf(mismatchedClone.clonePackageName), compat.mismatchedSignatureClonePackages)
+
+        val report = manager.collectDiagnosticsReport(
+            environment = DiagnosticEnvironmentInfo(
+                appVersionName = "1.0.0",
+                appVersionCode = 1L,
+                androidRelease = "15",
+                androidSdkInt = 35,
+                deviceManufacturer = "vivo",
+                deviceModel = "V2408A",
+                supportedAbis = listOf("arm64-v8a"),
+                isOriginOsDevice = true,
+            ),
+            nowEpochMs = 1_760_000_123_000L,
+        )
+
+        assertEquals(2, report.totalInstalledClones)
+        assertEquals(1, report.matchingSignatureCloneCount)
+        assertEquals(1, report.mismatchedSignatureCloneCount)
+        assertEquals(1, report.crashCount)
+
+        val diag1 = report.cloneDiagnostics.single { it.clonePackageName == matchingClone.clonePackageName }
+        assertEquals(true, diag1.signatureMatchesManager)
+        assertNotNull(diag1.sanitizedCrashSummary)
+        assertEquals(1_760_000_000_000L, diag1.crashRecordedAtEpochMs)
+
+        val diag2 = report.cloneDiagnostics.single { it.clonePackageName == mismatchedClone.clonePackageName }
+        assertEquals(false, diag2.signatureMatchesManager)
+        assertEquals(null, diag2.sanitizedCrashSummary)
+
+        val text = report.copyableSanitizedText
+        assertTrue("Report must contain Android version", text.contains("Android 15") && text.contains("API 35"))
+        assertTrue("Report must contain device model & ABI", text.contains("vivo") && text.contains("V2408A") && text.contains("arm64-v8a"))
+        assertTrue("Report must contain signing key short digest", text.contains(manager.signingKeySummary().shortFingerprint))
+        assertTrue("Report must contain clone exception summary", text.contains("UnsatisfiedLinkError"))
+        assertTrue("Report must flag mismatched signature clones", text.contains(mismatchedClone.clonePackageName))
+
+        assertFalse("Must redact password", text.contains("TopSecretLogin#8"))
+        assertFalse("Must redact accessToken", text.contains("tok_live_secret_777"))
+        assertFalse("Must redact JWT", text.contains("eyJhbGciOiJIUzI1NiJ9"))
+        assertFalse("Must redact phone", text.contains("13800138000"))
+        assertFalse("Must redact email", text.contains("student@univ.edu.cn"))
+        assertFalse("Must redact OAID", text.contains("deadbeef00112233deadbeef00112233"))
+    }
+
     private fun readLauncherIconPngFromApk(apkFile: File): ByteArray {
         ZipFile(apkFile).use { zip ->
             val iconEntry = zip.entries().toList().single { it.name.startsWith("res/") && it.name.endsWith(".png") }
@@ -1496,7 +1818,8 @@ class CloneOrchestratorTest {
         private val allowSystemInstalls: Boolean = true,
         private val autoRegisterInstalledClones: Boolean = false,
     ) : ClonePlatformGateway {
-        private val installedApps = apps.toMutableList()
+        val installedApps = apps.toMutableList()
+        private val cloneCrashLogs = mutableMapOf<String, CloneCrashLogPayload>()
         val installRequests = mutableListOf<Pair<File, String>>()
         val uninstallRequests = mutableListOf<String>()
         val launchedPackages = mutableListOf<String>()
@@ -1538,10 +1861,31 @@ class CloneOrchestratorTest {
             openSettingsCallCount++
         }
 
+        override fun readCloneCrashSummary(clonePackageName: String): CloneCrashLogPayload? =
+            cloneCrashLogs[clonePackageName]
+
+        fun setCloneCrashLog(clonePackageName: String, payload: CloneCrashLogPayload?) {
+            if (payload == null) {
+                cloneCrashLogs.remove(clonePackageName)
+            } else {
+                cloneCrashLogs[clonePackageName] = payload
+            }
+        }
+
         fun registerInstalledApk(apkFile: File, clonePackageName: String) {
             val decoded = ZipFile(apkFile).use { zip ->
                 BinaryManifestInspector.inspect(zip.getInputStream(zip.getEntry("AndroidManifest.xml")).readBytes())
             }
+            val certSha256 = runCatching {
+                val verified = ApkVerifier.Builder(apkFile)
+                    .setMinCheckedPlatformVersion(24)
+                    .setMaxCheckedPlatformVersion(35)
+                    .build()
+                    .verify()
+                verified.signerCertificates.firstOrNull()?.encoded?.let { bytes ->
+                    MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+                }
+            }.getOrNull()
             val fgsMask = decoded.services.fold(0) { acc, svc -> acc or svc.foregroundServiceType }
             val persistedCopy = File(apkFile.parentFile, "${clonePackageName}.installed.apk")
             apkFile.copyTo(persistedCopy, overwrite = true)
@@ -1555,6 +1899,7 @@ class CloneOrchestratorTest {
                 requestedPermissions = decoded.usesPermissions,
                 foregroundServiceTypes = fgsMask,
                 isSystemApp = false,
+                signingCertificateSha256 = certSha256,
             )
         }
 

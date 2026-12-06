@@ -18,6 +18,7 @@ data class InstalledSourceApp(
     val requestedPermissions: List<String> = emptyList(),
     val foregroundServiceTypes: Int = 0,
     val isSystemApp: Boolean = false,
+    val signingCertificateSha256: String? = null,
 )
 
 data class SourceAppCatalogItem(
@@ -230,6 +231,111 @@ data class BatchUninstallResult(
     val failedCount: Int get() = items.size - succeededCount
 }
 
+data class SigningKeySummary(
+    val sha256Fingerprint: String,
+    val formattedSha256Fingerprint: String,
+    val shortFingerprint: String,
+    val subjectDn: String,
+    val notBeforeEpochMs: Long,
+    val notAfterEpochMs: Long,
+)
+
+enum class SigningKeyBackupError {
+    EMPTY_PASSPHRASE,
+    WEAK_PASSPHRASE,
+    INVALID_FORMAT,
+    UNSUPPORTED_VERSION,
+    WRONG_PASSPHRASE_OR_CORRUPTED,
+    CORRUPTED_KEY_MATERIAL,
+    STORAGE_ERROR,
+}
+
+data class SigningKeyExportResult(
+    val succeeded: Boolean,
+    val backupBytes: ByteArray? = null,
+    val sha256Fingerprint: String? = null,
+    val suggestedFileName: String? = null,
+    val errorCode: SigningKeyBackupError? = null,
+    val errorMessage: String? = null,
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is SigningKeyExportResult) return false
+        return succeeded == other.succeeded &&
+            backupBytes.contentEquals(other.backupBytes) &&
+            sha256Fingerprint == other.sha256Fingerprint &&
+            suggestedFileName == other.suggestedFileName &&
+            errorCode == other.errorCode &&
+            errorMessage == other.errorMessage
+    }
+
+    override fun hashCode(): Int {
+        var result = succeeded.hashCode()
+        result = 31 * result + (backupBytes?.contentHashCode() ?: 0)
+        result = 31 * result + (sha256Fingerprint?.hashCode() ?: 0)
+        result = 31 * result + (suggestedFileName?.hashCode() ?: 0)
+        result = 31 * result + (errorCode?.hashCode() ?: 0)
+        result = 31 * result + (errorMessage?.hashCode() ?: 0)
+        return result
+    }
+}
+
+data class SigningKeyImportResult(
+    val succeeded: Boolean,
+    val previousSha256Fingerprint: String,
+    val activeSha256Fingerprint: String,
+    val keyChanged: Boolean,
+    val errorCode: SigningKeyBackupError? = null,
+    val errorMessage: String? = null,
+)
+
+data class SigningKeyCompatibilitySummary(
+    val activeKey: SigningKeySummary,
+    val totalInstalledClones: Int,
+    val matchingSignatureCloneCount: Int,
+    val mismatchedSignatureClonePackages: List<String>,
+)
+
+data class CloneCrashLogPayload(
+    val rawSummary: String,
+    val recordedAtEpochMs: Long? = null,
+)
+
+data class DiagnosticEnvironmentInfo(
+    val appVersionName: String,
+    val appVersionCode: Long,
+    val androidRelease: String,
+    val androidSdkInt: Int,
+    val deviceManufacturer: String,
+    val deviceModel: String,
+    val supportedAbis: List<String>,
+    val isOriginOsDevice: Boolean = false,
+)
+
+data class CloneCrashDiagnosticItem(
+    val clonePackageName: String,
+    val cloneDisplayName: String,
+    val sourcePackageName: String,
+    val sourceDisplayName: String,
+    val slotNumber: Int,
+    val signatureMatchesManager: Boolean?,
+    val sanitizedCrashSummary: String?,
+    val crashRecordedAtEpochMs: Long? = null,
+)
+
+data class DiagnosticsReport(
+    val generatedAtEpochMs: Long,
+    val environment: DiagnosticEnvironmentInfo,
+    val signingKeySummary: SigningKeySummary,
+    val shizukuStatus: ShizukuStatus,
+    val totalInstalledClones: Int,
+    val matchingSignatureCloneCount: Int,
+    val mismatchedSignatureCloneCount: Int,
+    val cloneDiagnostics: List<CloneCrashDiagnosticItem>,
+    val crashCount: Int,
+    val copyableSanitizedText: String,
+)
+
 class IncompatibleSourceAppException(
     val packageName: String,
     message: String,
@@ -244,6 +350,7 @@ interface ClonePlatformGateway {
     fun requestUninstallPackage(packageName: String): Boolean = false
     fun launchPackage(packageName: String): Boolean = false
     fun openKeepAliveSettings(packageName: String): Boolean = false
+    fun readCloneCrashSummary(clonePackageName: String): CloneCrashLogPayload? = null
 }
 
 interface PrivilegedApkInstaller {

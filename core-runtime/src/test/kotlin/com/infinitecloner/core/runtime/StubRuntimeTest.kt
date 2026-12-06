@@ -923,6 +923,46 @@ class StubRuntimeTest {
         )
     }
 
+    @Test
+    fun sanitizesJsonCredentialsAndReadsLatestCrashSnapshotWithTimestamp() {
+        val privateDir = tempFolder.newFolder("clone_crash_snapshot")
+        assertEquals(null, StubRuntime.readLatestCrashSnapshot(privateDir))
+
+        val rawText = """
+            {"account":"student","password":"MyPassword!99","accessToken":"tok_abc_12345","sessionId":"sess_98765","oaid":"aabbccdd11223344aabbccdd11223344"}
+            Authorization: Basic dXNlcjpwYXNzMTIz
+            phone=13987654321 email=bob@campus.edu.cn
+            signingCertificateSha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+        """.trimIndent()
+
+        val sanitized = StubRuntime.sanitizeDiagnosticText(rawText)
+        assertFalse("Must redact JSON password", sanitized.contains("MyPassword!99"))
+        assertFalse("Must redact JSON accessToken", sanitized.contains("tok_abc_12345"))
+        assertFalse("Must redact JSON sessionId", sanitized.contains("sess_98765"))
+        assertFalse("Must redact JSON oaid", sanitized.contains("aabbccdd11223344aabbccdd11223344"))
+        assertFalse("Must redact Basic auth credentials", sanitized.contains("dXNlcjpwYXNzMTIz"))
+        assertFalse("Must redact phone number", sanitized.contains("13987654321"))
+        assertFalse("Must redact email", sanitized.contains("bob@campus.edu.cn"))
+        assertTrue(
+            "Must preserve non-sensitive signing fingerprint",
+            sanitized.contains("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+        )
+
+        val record = StubRuntime.recordCrash(
+            privateStorageDir = privateDir,
+            threadName = "main",
+            throwable = RuntimeException("""{"password":"HiddenLoginPwd","accessToken":"SecretJwtLike"}"""),
+            clonePackageName = "com.infinitecloner.clone.cn_ulearning_yxy_12345678.s1",
+            targetPackageName = "cn.ulearning.yxy",
+        )
+        val snapshot = StubRuntime.readLatestCrashSnapshot(privateDir)
+        assertNotNull(snapshot)
+        assertEquals(record.sanitizedSummary, snapshot!!.sanitizedSummary)
+        assertTrue("Snapshot timestamp must be positive", snapshot.recordedAtEpochMs > 0L)
+        assertFalse(snapshot.sanitizedSummary.contains("HiddenLoginPwd"))
+        assertFalse(snapshot.sanitizedSummary.contains("SecretJwtLike"))
+    }
+
     private fun createDummyApk(name: String, entries: List<String>): File {
         val file = tempFolder.newFile(name)
         ZipOutputStream(file.outputStream()).use { zos ->

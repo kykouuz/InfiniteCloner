@@ -1,5 +1,6 @@
 package com.infinitecloner.manager
 
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Bundle
 import android.text.Editable
@@ -135,6 +136,12 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
 
         btnAuthorizeShizuku.setOnClickListener {
             shizukuInstaller.requestPermission(SHIZUKU_PERMISSION_REQUEST_CODE)
+        }
+        findViewById<Button>(R.id.btnOpenDiagnostics).setOnClickListener {
+            startActivity(Intent(this, DiagnosticsActivity::class.java))
+        }
+        findViewById<Button>(R.id.btnOpenSettings).setOnClickListener {
+            startActivity(Intent(this, SettingsActivity::class.java))
         }
         if (OriginOsSettingsNavigator.isVivoOriginOsDevice()) {
             btnOriginOsPower.visibility = View.VISIBLE

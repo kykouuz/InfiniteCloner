@@ -13,6 +13,11 @@ data class CrashRecord(
     val sanitizedSummary: String,
 )
 
+data class CrashSummarySnapshot(
+    val sanitizedSummary: String,
+    val recordedAtEpochMs: Long,
+)
+
 internal object CrashLogStore {
     private const val CRASH_DIR_NAME = "crash_logs"
     private const val LATEST_FILE_NAME = "latest_crash.txt"
@@ -20,9 +25,13 @@ internal object CrashLogStore {
     private const val MAX_SUMMARY_CHARS = 16_384
 
     private val BEARER_REGEX = Regex("(?i)(Bearer\\s+)[A-Za-z0-9._~+/=-]+")
+    private val BASIC_AUTH_REGEX = Regex("(?i)(Basic\\s+)[A-Za-z0-9+/=]{6,}")
     private val JWT_REGEX = Regex("eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}")
+    private val JSON_SECRET_REGEX = Regex(
+        "(?i)(\"(?:password|passwd|pwd|token|access_token|accessToken|refresh_token|refreshToken|id_token|idToken|auth_token|authToken|secret|cookie|session|session_id|sessionId|authorization|oaid|vaid|aaid|imei|imsi|android_id|androidId)\"\\s*:\\s*\")[^\"]*(\")",
+    )
     private val KEY_VALUE_SECRET_REGEX = Regex(
-        "(?i)\\b(password|passwd|pwd|token|access_token|refresh_token|secret|cookie|session|authorization|oaid|imei|android_id)\\s*([=:])\\s*[^\\s,;\"'&]+",
+        "(?i)\\b(password|passwd|pwd|token|access_token|accessToken|refresh_token|refreshToken|id_token|idToken|auth_token|authToken|secret|cookie|session|session_id|sessionId|authorization|oaid|vaid|aaid|imei|imsi|android_id|androidId)\\s*([=:])\\s*[^\\s,;\"'&]+",
     )
     private val EMAIL_REGEX = Regex("[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}")
     private val CN_PHONE_REGEX = Regex("(?<!\\d)1[3-9]\\d{9}(?!\\d)")
@@ -68,14 +77,25 @@ internal object CrashLogStore {
     }
 
     fun readLatest(privateStorageDir: File): String? {
+        return readLatestSnapshot(privateStorageDir)?.sanitizedSummary
+    }
+
+    fun readLatestSnapshot(privateStorageDir: File): CrashSummarySnapshot? {
         val latestFile = File(File(privateStorageDir, CRASH_DIR_NAME), LATEST_FILE_NAME)
-        return if (latestFile.isFile) latestFile.readText(Charsets.UTF_8) else null
+        if (!latestFile.isFile) return null
+        val content = latestFile.readText(Charsets.UTF_8)
+        return CrashSummarySnapshot(
+            sanitizedSummary = sanitize(content).take(MAX_SUMMARY_CHARS),
+            recordedAtEpochMs = latestFile.lastModified().coerceAtLeast(1L),
+        )
     }
 
     internal fun sanitize(raw: String): String {
         var result = raw
         result = BEARER_REGEX.replace(result, "$1[REDACTED]")
+        result = BASIC_AUTH_REGEX.replace(result, "$1[REDACTED]")
         result = JWT_REGEX.replace(result, "[REDACTED_JWT]")
+        result = JSON_SECRET_REGEX.replace(result, "$1[REDACTED]$2")
         result = KEY_VALUE_SECRET_REGEX.replace(result, "$1$2[REDACTED]")
         result = EMAIL_REGEX.replace(result, "[REDACTED_EMAIL]")
         result = CN_PHONE_REGEX.replace(result, "[REDACTED_PHONE]")
