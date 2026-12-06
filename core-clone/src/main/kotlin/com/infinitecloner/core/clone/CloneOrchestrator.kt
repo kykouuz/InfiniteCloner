@@ -52,9 +52,10 @@ class CloneOrchestrator(
         val outputDir = File(storageDir, "apks").apply { mkdirs() }
         val outputApk = File(outputDir, "$clonePackageName.apk")
 
+        val safeForegroundServiceTypes = sourceApp.foregroundServiceTypes and FGS_TYPE_SPECIAL_USE.inv()
         val safeMirroredPermissions = buildMirroredPermissions(
             requestedPermissions = sourceApp.requestedPermissions,
-            foregroundServiceTypes = sourceApp.foregroundServiceTypes,
+            foregroundServiceTypes = safeForegroundServiceTypes,
         )
         val seedJson = CloneSeedCodec.encode(
             CloneSeed(
@@ -76,7 +77,7 @@ class CloneOrchestrator(
                 newPackageName = clonePackageName,
                 newApplicationLabel = cloneDisplayName,
                 mirroredPermissions = safeMirroredPermissions,
-                foregroundServiceTypes = sourceApp.foregroundServiceTypes,
+                foregroundServiceTypes = safeForegroundServiceTypes,
             ),
             seedJsonPayload = seedJson,
             signingMaterial = signingMaterial,
@@ -102,8 +103,7 @@ class CloneOrchestrator(
         for (raw in requestedPermissions) {
             val perm = raw.trim()
             if (perm.startsWith("android.permission.") ||
-                perm.startsWith("com.android.launcher.permission.") ||
-                perm.startsWith("com.vivo.notification.permission.")
+                perm.startsWith("com.android.launcher.permission.")
             ) {
                 result += perm
             }
@@ -130,6 +130,8 @@ class CloneOrchestrator(
         const val CLONE_PACKAGE_PREFIX = "com.infinitecloner.clone."
         const val STUB_TEMPLATE_PACKAGE = "com.infinitecloner.stub.template"
 
+        private const val FGS_TYPE_SPECIAL_USE = 0x40000000
+
         private val FGS_TYPE_TO_PERMISSION = listOf(
             0x00000001 to "android.permission.FOREGROUND_SERVICE_DATA_SYNC",
             0x00000002 to "android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK",
@@ -142,7 +144,7 @@ class CloneOrchestrator(
             0x00000100 to "android.permission.FOREGROUND_SERVICE_HEALTH",
             0x00000200 to "android.permission.FOREGROUND_SERVICE_REMOTE_MESSAGING",
             0x00000400 to "android.permission.FOREGROUND_SERVICE_SYSTEM_EXEMPTED",
-            0x40000000 to "android.permission.FOREGROUND_SERVICE_SPECIAL_USE",
+            0x00002000 to "android.permission.FOREGROUND_SERVICE_MEDIA_PROCESSING",
         )
 
         fun buildClonePackageName(sourcePackageName: String, slotNumber: Int): String {

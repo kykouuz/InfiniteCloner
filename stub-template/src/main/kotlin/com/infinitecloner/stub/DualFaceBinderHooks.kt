@@ -19,6 +19,7 @@ import android.os.Process
 import android.util.Log
 import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
+import com.infinitecloner.core.runtime.AttributionSourceEntry
 import com.infinitecloner.core.runtime.CloneIdentityContext
 import com.infinitecloner.core.runtime.CloneStoragePolicyContext
 import com.infinitecloner.core.runtime.PackageQueryResolution
@@ -110,17 +111,35 @@ internal object DualFaceBinderHooks {
     ): ApplicationInfo {
         return ApplicationInfo(sourceAppInfo).apply {
             packageName = identity.sourcePackageName
-            uid = identity.cloneUid
-            dataDir = cloneBaseAppInfo.dataDir
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                deviceProtectedDataDir = cloneBaseAppInfo.deviceProtectedDataDir
-                AndroidReflection.setFieldValue(
-                    this,
-                    "credentialProtectedDataDir",
-                    AndroidReflection.getFieldValue(cloneBaseAppInfo, "credentialProtectedDataDir"),
-                )
-            }
+            applyIsolatedUidAndDataDirs(this, identity.cloneUid, cloneBaseAppInfo)
         }
+    }
+
+    fun applyIsolatedUidAndDataDirs(
+        target: ApplicationInfo,
+        cloneUid: Int,
+        cloneBaseAppInfo: ApplicationInfo,
+    ) {
+        target.uid = cloneUid
+        target.dataDir = cloneBaseAppInfo.dataDir
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            target.deviceProtectedDataDir = cloneBaseAppInfo.deviceProtectedDataDir
+            AndroidReflection.setFieldValue(
+                target,
+                "credentialProtectedDataDir",
+                AndroidReflection.getFieldValue(cloneBaseAppInfo, "credentialProtectedDataDir"),
+            )
+        }
+    }
+
+    fun fixContextIdentity(context: Context?, identity: CloneIdentityContext) {
+        if (context == null) return
+        AndroidReflection.setFieldValue(context, "mBasePackageName", identity.sourcePackageName)
+        AndroidReflection.setFieldValue(context, "mOpPackageName", identity.clonePackageName)
+        fixAttributionSourceInPlace(
+            AndroidReflection.getFieldValue(context, "mAttributionSource"),
+            identity,
+        )
     }
 
     fun fixAttributionSourceInPlace(obj: Any?, identity: CloneIdentityContext) {
@@ -146,8 +165,12 @@ internal object DualFaceBinderHooks {
         if (state == null) return
         val uid = AndroidReflection.getFieldValue(state, "uid") as? Int ?: -1
         val pkg = AndroidReflection.getFieldValue(state, "packageName") as? String
-        if (uid == identity.cloneUid || pkg == identity.sourcePackageName) {
-            AndroidReflection.setFieldValue(state, "packageName", identity.clonePackageName)
+        val resolved = StubRuntime.resolveAttributionChain(
+            chain = listOf(AttributionSourceEntry(uid = uid, packageName = pkg)),
+            context = identity,
+        ).first().packageName
+        if (resolved != pkg) {
+            AndroidReflection.setFieldValue(state, "packageName", resolved)
         }
         val nextArr = AndroidReflection.getFieldValue(state, "next") as? Array<*>
         if (nextArr != null) {
@@ -397,6 +420,19 @@ internal object DualFaceBinderHooks {
             val name = method.name
             val mutableArgs: Array<Any?>? = args?.let { src -> Array(src.size) { idx -> src[idx] } }
 
+            if (name == "getPackagesForUid" && mutableArgs != null && mutableArgs.isNotEmpty() && mutableArgs[0] == identity.cloneUid) {
+                return arrayOf(identity.sourcePackageName)
+            }
+            if (name == "getNameForUid" && mutableArgs != null && mutableArgs.isNotEmpty() && mutableArgs[0] == identity.cloneUid) {
+                return identity.sourcePackageName
+            }
+            if (name == "hasSigningCertificateByUid" && mutableArgs != null && mutableArgs.isNotEmpty() && mutableArgs[0] == identity.cloneUid) {
+                val genuineUid = genuineSourcePackageInfo.applicationInfo?.uid
+                if (genuineUid != null && genuineUid > 0) {
+                    mutableArgs[0] = genuineUid
+                }
+            }
+
             if (mutableArgs != null) {
                 for (i in mutableArgs.indices) {
                     val arg = mutableArgs[i]
@@ -543,17 +579,13 @@ internal object DualFaceBinderHooks {
                 }
             }
 
-            // Intercept IActivityManager.getContentProvider for source-owned authorities so in-process
-            // or FileProvider queries resolve cleanly against the clone's proxy provider.
-            if (ifaceName.endsWith("IActivityManager") && methodName == "getContentProvider" && mutableArgs != null) {
+            // Intercept IActivityManager.getContentProvider for source-owned authorities so FileProvider
+            // or source provider queries resolve cleanly against the clone's declared StubProxyProvider.
+            if (ifaceName.endsWith("IActivityManager") && methodName.startsWith("getContentProvider") && mutableArgs != null) {
                 for (i in mutableArgs.indices) {
                     val arg = mutableArgs[i] as? String ?: continue
                     if (arg in StubRuntimeSession.sourceOwnedAuthorities) {
-                        mutableArgs[i] = StubRuntime.resolveProviderAuthority(
-                            authority = arg,
-                            ownedSourceAuthorities = StubRuntimeSession.sourceOwnedAuthorities,
-                            context = identity,
-                        )
+                        mutableArgs[i] = "${identity.clonePackageName}.proxy"
                     }
                 }
             }

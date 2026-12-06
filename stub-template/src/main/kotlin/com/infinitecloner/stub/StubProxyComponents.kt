@@ -44,11 +44,7 @@ internal object CloneServiceBridge {
         val targetClassName = when {
             component != null && (component.packageName == targetPkg || component.packageName == clonePkg) -> {
                 if (component.className in STUB_SERVICES) return intent
-                resolveFullClassName(targetPkg, component.className)
-            }
-            component == null && (intent.`package` == targetPkg || intent.`package` == clonePkg) -> {
-                // Implicit service intent scoped to source package; resolve from source services table if possible
-                resolveImplicitSourceService(intent) ?: return intent
+                CloneIntentRewriter.resolveFullClassName(targetPkg, component.className)
             }
             else -> return intent
         }
@@ -62,29 +58,8 @@ internal object CloneServiceBridge {
         }
     }
 
-    @Suppress("DEPRECATION")
-    fun unwrapServiceIntent(proxyIntent: Intent?): Intent? {
-        if (proxyIntent == null) return null
-        proxyIntent.setExtrasClassLoader(StubRuntimeSession.activeClassLoader() ?: javaClass.classLoader)
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            proxyIntent.getParcelableExtra(EXTRA_TARGET_SERVICE_INTENT, Intent::class.java)
-        } else {
-            proxyIntent.getParcelableExtra(EXTRA_TARGET_SERVICE_INTENT)
-        }
-    }
-
-    private fun resolveImplicitSourceService(intent: Intent): String? {
-        val action = intent.action ?: return null
-        return StubRuntimeSession.sourceServiceActions[action]
-    }
-
-    private fun resolveFullClassName(pkg: String, rawClassName: String): String {
-        return when {
-            rawClassName.startsWith(".") -> "$pkg$rawClassName"
-            '.' !in rawClassName -> "$pkg.$rawClassName"
-            else -> rawClassName
-        }
-    }
+    fun unwrapServiceIntent(proxyIntent: Intent?): Intent? =
+        CloneIntentRewriter.unwrapParcelableIntent(proxyIntent, EXTRA_TARGET_SERVICE_INTENT)
 }
 
 open class StubProxyService : Service() {
@@ -144,6 +119,9 @@ open class StubProxyService : Service() {
     }
 
     private fun attachHostedService(target: Service, className: String) {
+        StubRuntimeSession.identityContext?.let { identity ->
+            DualFaceBinderHooks.fixContextIdentity(baseContext, identity)
+        }
         val activityThread = AndroidReflection.getFieldValue(this, "mThread")
         val token = AndroidReflection.getFieldValue(this, "mToken")
         val am = AndroidReflection.getFieldValue(this, "mActivityManager")
@@ -242,34 +220,33 @@ class StubProxyProvider : ContentProvider() {
     ): Int = 0
 
     private fun resolveBackingFile(uri: Uri): File? {
-        val encodedPath = uri.getQueryParameter(PARAM_FILE_PATH)
-        if (!encodedPath.isNullOrBlank()) {
-            val storageCtx = StubRuntimeSession.storagePolicyContext
-            val resolved = if (storageCtx != null) {
-                StubRuntime.resolveStoragePath(encodedPath, storageCtx).resolvedPath
-            } else {
-                encodedPath
-            }
-            return File(resolved)
-        }
-
-        // Fallback: resolve standard FileProvider path segments under clone private/external storage
         val ctx = context ?: return null
         val segments = uri.pathSegments
         if (segments.size < 2) return null
+        val rootTag = segments.first().lowercase()
         val relPath = segments.drop(1).joinToString(File.separator)
-        val candidates = listOfNotNull(
+        val extFiles = ctx.getExternalFilesDir(null)
+        val extCache = ctx.externalCacheDir
+
+        // Prefer existing file across clone private/external storage roots
+        val allCandidates = listOfNotNull(
             File(ctx.filesDir, relPath),
             File(ctx.cacheDir, relPath),
-            ctx.getExternalFilesDir(null)?.let { File(it, relPath) },
-            ctx.externalCacheDir?.let { File(it, relPath) },
+            extFiles?.let { File(it, relPath) },
+            extCache?.let { File(it, relPath) },
         )
-        return candidates.firstOrNull { it.exists() } ?: candidates.firstOrNull()
+        allCandidates.firstOrNull { it.exists() }?.let { return it }
+
+        // For newly created targets (e.g. MediaStore.EXTRA_OUTPUT camera photos), pick root matching FileProvider tag
+        return when {
+            "external" in rootTag && "cache" in rootTag && extCache != null -> File(extCache, relPath)
+            "external" in rootTag && extFiles != null -> File(extFiles, relPath)
+            "cache" in rootTag -> File(ctx.cacheDir, relPath)
+            else -> allCandidates.firstOrNull()
+        }
     }
 
     companion object {
-        private const val PARAM_FILE_PATH = "ic_path"
-
         fun rewriteOutgoingIntentUris(intent: Intent): Intent {
             val clonePkg = StubRuntimeSession.clonePackageName
             if (clonePkg.isEmpty()) return intent

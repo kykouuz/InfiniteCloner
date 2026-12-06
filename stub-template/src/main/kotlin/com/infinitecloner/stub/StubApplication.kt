@@ -298,16 +298,7 @@ class StubApplication : Application() {
             loadedAppInfo.theme = sourceInfo.applicationThemeResId
         }
         loadedAppInfo.metaData = genuineAppInfo.metaData
-        loadedAppInfo.uid = cloneUid
-        loadedAppInfo.dataDir = cloneBaseAppInfo.dataDir
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            loadedAppInfo.deviceProtectedDataDir = cloneBaseAppInfo.deviceProtectedDataDir
-            AndroidReflection.setFieldValue(
-                loadedAppInfo,
-                "credentialProtectedDataDir",
-                AndroidReflection.getFieldValue(cloneBaseAppInfo, "credentialProtectedDataDir"),
-            )
-        }
+        DualFaceBinderHooks.applyIsolatedUidAndDataDirs(loadedAppInfo, cloneUid, cloneBaseAppInfo)
         StubRuntimeSession.stubApplicationInfo = loadedAppInfo
 
         // Patch LoadedApk package name & register in ActivityThread.mPackages under BOTH clone & source names
@@ -344,12 +335,7 @@ class StubApplication : Application() {
         }
 
         // Patch ContextImpl: internal getPackageName() -> sourcePkg, opPackageName & AttributionSource -> clonePkg!
-        AndroidReflection.setFieldValue(base, "mBasePackageName", sourcePkg)
-        AndroidReflection.setFieldValue(base, "mOpPackageName", clonePkg)
-        DualFaceBinderHooks.fixAttributionSourceInPlace(
-            AndroidReflection.getFieldValue(base, "mAttributionSource"),
-            identityContext,
-        )
+        DualFaceBinderHooks.fixContextIdentity(base, identityContext)
         AndroidReflection.setFieldValue(base, "mResources", sourceResources)
         AndroidReflection.setFieldValue(base, "mTheme", null)
 
@@ -489,33 +475,26 @@ class StubApplication : Application() {
         private val sourceFactory: AppComponentFactory,
         private val stubClassLoader: ClassLoader,
     ) : AppComponentFactory() {
-        override fun instantiateActivity(cl: ClassLoader, className: String, intent: Intent?): android.app.Activity {
-            if (className.startsWith("com.infinitecloner.stub.")) {
-                return stubClassLoader.loadClass(className).getDeclaredConstructor().newInstance() as android.app.Activity
+        @Suppress("UNCHECKED_CAST")
+        private inline fun <T> instantiateStubOr(className: String, fallback: () -> T): T {
+            return if (className.startsWith("com.infinitecloner.stub.")) {
+                stubClassLoader.loadClass(className).getDeclaredConstructor().newInstance() as T
+            } else {
+                fallback()
             }
-            return sourceFactory.instantiateActivity(cl, className, intent)
         }
 
-        override fun instantiateService(cl: ClassLoader, className: String, intent: Intent?): android.app.Service {
-            if (className.startsWith("com.infinitecloner.stub.")) {
-                return stubClassLoader.loadClass(className).getDeclaredConstructor().newInstance() as android.app.Service
-            }
-            return sourceFactory.instantiateService(cl, className, intent)
-        }
+        override fun instantiateActivity(cl: ClassLoader, className: String, intent: Intent?): android.app.Activity =
+            instantiateStubOr(className) { sourceFactory.instantiateActivity(cl, className, intent) }
 
-        override fun instantiateReceiver(cl: ClassLoader, className: String, intent: Intent?): android.content.BroadcastReceiver {
-            if (className.startsWith("com.infinitecloner.stub.")) {
-                return stubClassLoader.loadClass(className).getDeclaredConstructor().newInstance() as android.content.BroadcastReceiver
-            }
-            return sourceFactory.instantiateReceiver(cl, className, intent)
-        }
+        override fun instantiateService(cl: ClassLoader, className: String, intent: Intent?): android.app.Service =
+            instantiateStubOr(className) { sourceFactory.instantiateService(cl, className, intent) }
 
-        override fun instantiateProvider(cl: ClassLoader, className: String): ContentProvider {
-            if (className.startsWith("com.infinitecloner.stub.")) {
-                return stubClassLoader.loadClass(className).getDeclaredConstructor().newInstance() as ContentProvider
-            }
-            return sourceFactory.instantiateProvider(cl, className)
-        }
+        override fun instantiateReceiver(cl: ClassLoader, className: String, intent: Intent?): android.content.BroadcastReceiver =
+            instantiateStubOr(className) { sourceFactory.instantiateReceiver(cl, className, intent) }
+
+        override fun instantiateProvider(cl: ClassLoader, className: String): ContentProvider =
+            instantiateStubOr(className) { sourceFactory.instantiateProvider(cl, className) }
     }
 
     companion object {

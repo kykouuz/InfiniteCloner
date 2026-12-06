@@ -86,14 +86,17 @@ internal object CloneIntentRewriter {
         }
     }
 
+    fun unwrapTargetIntent(proxyIntent: Intent?): Intent? =
+        unwrapParcelableIntent(proxyIntent, EXTRA_TARGET_INTENT)
+
     @Suppress("DEPRECATION")
-    fun unwrapTargetIntent(proxyIntent: Intent?): Intent? {
+    internal fun unwrapParcelableIntent(proxyIntent: Intent?, extraKey: String): Intent? {
         if (proxyIntent == null) return null
         proxyIntent.setExtrasClassLoader(StubRuntimeSession.activeClassLoader() ?: javaClass.classLoader)
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            proxyIntent.getParcelableExtra(EXTRA_TARGET_INTENT, Intent::class.java)
+            proxyIntent.getParcelableExtra(extraKey, Intent::class.java)
         } else {
-            proxyIntent.getParcelableExtra(EXTRA_TARGET_INTENT)
+            proxyIntent.getParcelableExtra(extraKey)
         }
     }
 
@@ -122,7 +125,7 @@ internal object CloneIntentRewriter {
         }
     }
 
-    private fun resolveFullClassName(pkg: String, rawClassName: String): String {
+    internal fun resolveFullClassName(pkg: String, rawClassName: String): String {
         return when {
             rawClassName.startsWith(".") -> "$pkg$rawClassName"
             '.' !in rawClassName -> "$pkg.$rawClassName"
@@ -252,6 +255,9 @@ internal class CloneInstrumentation(
     }
 
     override fun callActivityOnCreate(activity: Activity, icicle: Bundle?) {
+        StubRuntimeSession.identityContext?.let { identity ->
+            DualFaceBinderHooks.fixContextIdentity(activity.baseContext, identity)
+        }
         base.callActivityOnCreate(activity, icicle)
     }
 

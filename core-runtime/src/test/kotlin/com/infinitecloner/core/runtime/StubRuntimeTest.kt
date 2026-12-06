@@ -247,13 +247,22 @@ class StubRuntimeTest {
                 context = identity,
             ),
         )
-        // PackageInfo query on IPackageManager maps clone pkg -> genuine source pkg so official certs are returned
+        // PackageInfo & signature queries on IPackageManager map clone pkg -> genuine source pkg so official certs are returned
         assertEquals(
             "cn.ulearning.yxy",
             StubRuntime.resolveSystemServiceCallerPackage(
                 serviceInterface = "android.content.pm.IPackageManager",
                 methodName = "getPackageInfoVersioned",
                 passedPackageName = identity.clonePackageName,
+                context = identity,
+            ),
+        )
+        assertEquals(
+            "cn.ulearning.yxy",
+            StubRuntime.resolveSystemServiceCallerPackage(
+                serviceInterface = "android.content.pm.IPackageManager",
+                methodName = "checkSignatures",
+                passedPackageName = "cn.ulearning.yxy",
                 context = identity,
             ),
         )

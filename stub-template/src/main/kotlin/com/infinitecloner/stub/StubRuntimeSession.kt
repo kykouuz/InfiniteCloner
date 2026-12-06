@@ -41,9 +41,6 @@ internal object StubRuntimeSession {
     var sourceActivities: Map<String, ActivityInfo> = emptyMap()
 
     @Volatile
-    var sourceServiceActions: Map<String, String> = emptyMap()
-
-    @Volatile
     var sourceOwnedAuthorities: Set<String> = emptySet()
 
     @Volatile

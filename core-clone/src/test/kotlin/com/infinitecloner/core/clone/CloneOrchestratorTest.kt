@@ -253,8 +253,10 @@ class CloneOrchestratorTest {
             entries = listOf("classes.dex", "lib/arm64-v8a/liblocSDK8b.so", "assets/ijm_lib/arm64-v8a/libexec.so"),
         )
         val stubFixture = loadStubTemplateFixture()
-        // location (0x08) | mediaProjection (0x20) | camera (0x40) | microphone (0x80)
-        val expectedFgsMask = 0x00000008 or 0x00000020 or 0x00000040 or 0x00000080
+        // location (0x08) | mediaProjection (0x20) | camera (0x40) | microphone (0x80) | mediaProcessing (0x2000)
+        // specialUse (0x40000000) must be stripped since stub proxy services don't declare PROPERTY_SPECIAL_USE_FGS_SUBTYPE
+        val expectedFgsMask = 0x00000008 or 0x00000020 or 0x00000040 or 0x00000080 or 0x00002000
+        val sourceDeclaredFgsMask = expectedFgsMask or 0x40000000
 
         val fakeGateway = FakeClonePlatformGateway(
             apps = listOf(
@@ -273,7 +275,7 @@ class CloneOrchestratorTest {
                         "android.permission.READ_MEDIA_IMAGES",
                         "cn.ulearning.yxy.push.permission.MESSAGE",
                     ),
-                    foregroundServiceTypes = expectedFgsMask,
+                    foregroundServiceTypes = sourceDeclaredFgsMask,
                 ),
             ),
         )
@@ -312,6 +314,8 @@ class CloneOrchestratorTest {
             assertTrue("FOREGROUND_SERVICE_MEDIA_PROJECTION missing", "android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" in decoded.usesPermissions)
             assertTrue("FOREGROUND_SERVICE_CAMERA missing", "android.permission.FOREGROUND_SERVICE_CAMERA" in decoded.usesPermissions)
             assertTrue("FOREGROUND_SERVICE_MICROPHONE missing", "android.permission.FOREGROUND_SERVICE_MICROPHONE" in decoded.usesPermissions)
+            assertTrue("FOREGROUND_SERVICE_MEDIA_PROCESSING missing", "android.permission.FOREGROUND_SERVICE_MEDIA_PROCESSING" in decoded.usesPermissions)
+            assertFalse("FOREGROUND_SERVICE_SPECIAL_USE must not be mirrored without subtype property", "android.permission.FOREGROUND_SERVICE_SPECIAL_USE" in decoded.usesPermissions)
 
             // Pre-declared hot-update placeholder components present (Activity, Service, Receiver, Provider)
             assertTrue("Expected placeholder proxy activities", decoded.activityNames.any { it.contains("StubProxyActivity") })
@@ -323,8 +327,8 @@ class CloneOrchestratorTest {
             val proxyServices = decoded.services.filter { it.name.contains("StubProxyService") }
             assertTrue(proxyServices.isNotEmpty())
             assertTrue(
-                "All proxy services must declare mirrored foregroundServiceType mask 0x${expectedFgsMask.toString(16)}, got $proxyServices",
-                proxyServices.all { (it.foregroundServiceType and expectedFgsMask) == expectedFgsMask },
+                "All proxy services must declare mirrored foregroundServiceType mask 0x${expectedFgsMask.toString(16)} without specialUse, got $proxyServices",
+                proxyServices.all { it.foregroundServiceType == expectedFgsMask },
             )
         }
     }
