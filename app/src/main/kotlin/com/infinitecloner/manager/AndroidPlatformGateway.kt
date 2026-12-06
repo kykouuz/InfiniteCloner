@@ -110,6 +110,66 @@ class AndroidPlatformGateway(
         return dispatchViewInstallIntent(apkFile)
     }
 
+    override fun requestUninstallPackage(packageName: String): Boolean {
+        val sessionOutcome = runCatching {
+            uninstallViaPackageInstaller(packageName)
+        }
+        if (sessionOutcome.isSuccess) {
+            return sessionOutcome.getOrThrow()
+        }
+        return dispatchDeleteIntent(packageName)
+    }
+
+    override fun launchPackage(packageName: String): Boolean {
+        val launchIntent = context.packageManager.getLaunchIntentForPackage(packageName) ?: return false
+        launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        return runCatching {
+            context.startActivity(launchIntent)
+            true
+        }.getOrDefault(false)
+    }
+
+    override fun openKeepAliveSettings(packageName: String): Boolean {
+        return OriginOsSettingsNavigator.openCloneKeepAliveSettings(context, packageName)
+    }
+
+    private fun uninstallViaPackageInstaller(packageName: String): Boolean {
+        val packageInstaller = context.packageManager.packageInstaller
+        val token = UUID.randomUUID().toString()
+        val pendingHandle = SystemInstallResultReceiver.registerPending(token)
+        try {
+            val callbackIntent = Intent(context, SystemInstallResultReceiver::class.java).apply {
+                action = SystemInstallResultReceiver.ACTION_INSTALL_RESULT
+                putExtra(SystemInstallResultReceiver.EXTRA_SESSION_TOKEN, token)
+            }
+            val mutableFlag = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                PendingIntent.FLAG_MUTABLE
+            } else {
+                0
+            }
+            val pendingIntent = PendingIntent.getBroadcast(
+                context,
+                requestCodeSeq.incrementAndGet(),
+                callbackIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or mutableFlag,
+            )
+            packageInstaller.uninstall(packageName, pendingIntent.intentSender)
+            return pendingHandle.await(USER_INSTALL_TIMEOUT_SECONDS)
+        } finally {
+            SystemInstallResultReceiver.unregisterPending(token)
+        }
+    }
+
+    private fun dispatchDeleteIntent(packageName: String): Boolean {
+        val deleteIntent = Intent(Intent.ACTION_DELETE, Uri.parse("package:$packageName")).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return runCatching {
+            context.startActivity(deleteIntent)
+            true
+        }.getOrDefault(false)
+    }
+
     private fun installViaPackageInstallerSession(apkFile: File, clonePackageName: String): Boolean {
         val packageInstaller = context.packageManager.packageInstaller
         val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {

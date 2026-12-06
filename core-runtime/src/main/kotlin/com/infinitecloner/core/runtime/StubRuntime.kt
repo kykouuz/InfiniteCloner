@@ -8,16 +8,21 @@ object StubRuntime {
     fun bootstrap(
         seedJson: String?,
         privateStorageDir: File,
+        additionalDataDirsToWipe: List<File> = emptyList(),
         sourceAppProbe: (targetPackageName: String) -> SourceAppRuntimeInfo?,
     ): BootstrapDecision {
         privateStorageDir.mkdirs()
         val stateFile = File(privateStorageDir, STATE_FILE_NAME)
-        val seed = loadOrPersistSeed(seedJson, stateFile)
-            ?: return BootstrapDecision.ShowStartupError(
-                title = "分身初始化失败",
-                sanitizedSummary = "未找到有效的分身引导配置（ic_clone_seed.json）",
-                crashLogFile = null,
-            )
+        val (seed, performedSelfWipe) = loadOrPersistSeed(
+            seedJson = seedJson,
+            privateStorageDir = privateStorageDir,
+            stateFile = stateFile,
+            additionalDataDirsToWipe = additionalDataDirsToWipe,
+        ) ?: return BootstrapDecision.ShowStartupError(
+            title = "分身初始化失败",
+            sanitizedSummary = "未找到有效的分身引导配置（ic_clone_seed.json）",
+            crashLogFile = null,
+        )
 
         val sourceInfo = sourceAppProbe(seed.targetPackageName)
         if (sourceInfo == null) {
@@ -46,6 +51,7 @@ object StubRuntime {
             seed = seed,
             sourceInfo = sourceInfo,
             virtualDeviceProfile = profile,
+            performedSelfWipe = performedSelfWipe,
         )
     }
 
@@ -156,7 +162,12 @@ object StubRuntime {
         return SourceApkLoadPlanner.resolve(sourceInfo)
     }
 
-    private fun loadOrPersistSeed(seedJson: String?, stateFile: File): CloneSeed? {
+    private fun loadOrPersistSeed(
+        seedJson: String?,
+        privateStorageDir: File,
+        stateFile: File,
+        additionalDataDirsToWipe: List<File>,
+    ): Pair<CloneSeed, Boolean>? {
         val assetSeed = seedJson?.takeIf { it.isNotBlank() }?.let { CloneSeedCodec.decode(it) }
         val persistedSeed = if (stateFile.isFile) {
             runCatching { CloneSeedCodec.decode(stateFile.readText(Charsets.UTF_8)) }.getOrNull()
@@ -164,33 +175,47 @@ object StubRuntime {
             null
         }
 
-        val resolvedSeed = when {
+        return when {
             assetSeed != null && (persistedSeed == null || assetSeed.seedVersion > persistedSeed.seedVersion) -> {
-                val withProfile = ensureProfile(assetSeed)
-                stateFile.writeText(CloneSeedCodec.encode(withProfile), Charsets.UTF_8)
-                withProfile
+                val shouldSelfWipe = persistedSeed != null && assetSeed.wipeDataOnApply
+                if (shouldSelfWipe) {
+                    wipeDirectoryContents(privateStorageDir)
+                    for (extraDir in additionalDataDirsToWipe) {
+                        wipeDirectoryContents(extraDir)
+                    }
+                    privateStorageDir.mkdirs()
+                }
+                val resolvedProfile = assetSeed.virtualDeviceProfile
+                    ?: (if (!shouldSelfWipe) persistedSeed?.virtualDeviceProfile else null)
+                    ?: generateVirtualDeviceProfile()
+                val persistedNext = assetSeed.copy(
+                    virtualDeviceProfile = resolvedProfile,
+                    wipeDataOnApply = false,
+                )
+                stateFile.writeText(CloneSeedCodec.encode(persistedNext), Charsets.UTF_8)
+                persistedNext to shouldSelfWipe
             }
             persistedSeed != null -> {
-                if (persistedSeed.virtualDeviceProfile != null) {
+                val resolved = if (persistedSeed.virtualDeviceProfile != null) {
                     persistedSeed
                 } else {
                     val backfilled = persistedSeed.copy(
                         virtualDeviceProfile = assetSeed?.virtualDeviceProfile ?: generateVirtualDeviceProfile(),
+                        wipeDataOnApply = false,
                     )
                     stateFile.writeText(CloneSeedCodec.encode(backfilled), Charsets.UTF_8)
                     backfilled
                 }
+                resolved to false
             }
             else -> null
         }
-        return resolvedSeed
     }
 
-    private fun ensureProfile(seed: CloneSeed): CloneSeed {
-        return if (seed.virtualDeviceProfile != null) {
-            seed
-        } else {
-            seed.copy(virtualDeviceProfile = generateVirtualDeviceProfile())
+    private fun wipeDirectoryContents(dir: File) {
+        if (!dir.exists() || !dir.isDirectory) return
+        dir.listFiles()?.forEach { child ->
+            runCatching { child.deleteRecursively() }
         }
     }
 }

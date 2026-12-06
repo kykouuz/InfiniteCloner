@@ -3,8 +3,10 @@ package com.infinitecloner.core.clone
 import com.infinitecloner.core.runtime.CloneSeed
 import com.infinitecloner.core.runtime.CloneSeedCodec
 import com.infinitecloner.core.runtime.StubRuntime
+import com.infinitecloner.core.runtime.VirtualDeviceProfile
 import java.io.File
 import java.security.MessageDigest
+import java.util.zip.ZipFile
 
 class CloneOrchestrator(
     private val platformGateway: ClonePlatformGateway,
@@ -68,6 +70,543 @@ class CloneOrchestrator(
         return allocateSlotsSkipping(occupied, count)
     }
 
+    fun listInstalledCloneGroups(query: String = ""): List<InstalledCloneGroup> {
+        val allInstalled = platformGateway.listInstalledApps()
+        val sourceAppsByPkg = allInstalled
+            .filterNot { it.isSystemApp }
+            .filterNot { isInfiniteClonerPackage(it.packageName) }
+            .associateBy { it.packageName }
+
+        val cloneInfos = allInstalled
+            .filter { it.packageName.startsWith(CLONE_PACKAGE_PREFIX) }
+            .mapNotNull { installedClone ->
+                val seed = readCloneSeedFromApk(installedClone.baseApkPath) ?: return@mapNotNull null
+                val sourceApp = sourceAppsByPkg[seed.targetPackageName]
+                val (syncStatus, addedPerms, addedFgs) = evaluateVersionSync(installedClone, seed, sourceApp)
+                val resolvedDisplayName = installedClone.displayName.takeIf {
+                    it.isNotBlank() && it != installedClone.packageName
+                } ?: seed.cloneDisplayName
+                InstalledCloneInfo(
+                    sourcePackageName = seed.targetPackageName,
+                    sourceDisplayName = sourceApp?.displayName ?: seed.sourceDisplayName,
+                    clonePackageName = installedClone.packageName,
+                    displayName = resolvedDisplayName,
+                    slotNumber = seed.slotNumber,
+                    remark = seed.customRemark,
+                    seedVersion = seed.seedVersion,
+                    builtForSourceVersionCode = seed.sourceVersionCode,
+                    currentSourceVersionCode = sourceApp?.versionCode,
+                    currentSourceVersionName = sourceApp?.versionName,
+                    virtualDeviceProfile = seed.virtualDeviceProfile,
+                    profileDigest = formatVirtualDeviceProfileDigest(seed.virtualDeviceProfile),
+                    syncStatus = syncStatus,
+                    addedPermissions = addedPerms,
+                    addedForegroundServiceTypes = addedFgs,
+                )
+            }
+
+        val normalizedQuery = query.trim().lowercase()
+        val grouped = cloneInfos
+            .groupBy { it.sourcePackageName }
+            .mapNotNull { (sourcePkg, items) ->
+                val sortedClones = items.sortedBy { it.slotNumber }
+                val sourceApp = sourceAppsByPkg[sourcePkg]
+                val sourceDisplayName = sourceApp?.displayName ?: sortedClones.first().sourceDisplayName
+                val matchesQuery = normalizedQuery.isEmpty() ||
+                    sourceDisplayName.lowercase().contains(normalizedQuery) ||
+                    sourcePkg.lowercase().contains(normalizedQuery) ||
+                    sortedClones.any { clone ->
+                        clone.displayName.lowercase().contains(normalizedQuery) ||
+                            (clone.remark?.lowercase()?.contains(normalizedQuery) == true) ||
+                            clone.clonePackageName.lowercase().contains(normalizedQuery)
+                    }
+                if (!matchesQuery) return@mapNotNull null
+
+                val pendingUpgradeCount = sortedClones.count { it.syncStatus == CloneVersionSyncStatus.NEEDS_OVERLAY_UPGRADE }
+                val hasVersionUpdate = sortedClones.any {
+                    it.syncStatus == CloneVersionSyncStatus.NEEDS_OVERLAY_UPGRADE ||
+                        it.syncStatus == CloneVersionSyncStatus.AUTO_HOT_SYNCED
+                }
+                InstalledCloneGroup(
+                    sourcePackageName = sourcePkg,
+                    sourceDisplayName = sourceDisplayName,
+                    sourceVersionName = sourceApp?.versionName,
+                    sourceVersionCode = sourceApp?.versionCode,
+                    isSourceInstalled = sourceApp != null,
+                    clones = sortedClones,
+                    needsOverlayUpgrade = pendingUpgradeCount > 0,
+                    hasVersionUpdate = hasVersionUpdate,
+                    pendingUpgradeCount = pendingUpgradeCount,
+                )
+            }
+
+        return grouped.sortedWith(
+            compareByDescending<InstalledCloneGroup> { it.needsOverlayUpgrade }
+                .thenBy { it.sourceDisplayName.lowercase() },
+        )
+    }
+
+    fun launchClone(clonePackageName: String): Boolean {
+        require(clonePackageName.startsWith(CLONE_PACKAGE_PREFIX)) {
+            "仅支持启动由 InfiniteCloner 创建的分身实例：$clonePackageName"
+        }
+        return platformGateway.launchPackage(clonePackageName)
+    }
+
+    fun openCloneKeepAliveSettings(clonePackageName: String): Boolean {
+        require(clonePackageName.startsWith(CLONE_PACKAGE_PREFIX)) {
+            "仅支持为 InfiniteCloner 分身实例打开保活与权限设置：$clonePackageName"
+        }
+        return platformGateway.openKeepAliveSettings(clonePackageName)
+    }
+
+    fun updateCloneRemark(
+        clonePackageName: String,
+        newRemark: String?,
+    ): CloneOperationResult {
+        val allInstalled = platformGateway.listInstalledApps()
+        val (_, existingSeed) = resolveInstalledClone(clonePackageName, allInstalled)
+        val sourceApp = resolveCompatibleSourceApp(existingSeed.targetPackageName, allInstalled)
+        val normalizedRemark = newRemark?.trim()?.takeIf { it.isNotEmpty() }
+        val updatedDisplayName = formatCloneDisplayName(
+            sourceDisplayName = sourceApp.displayName,
+            slotNumber = existingSeed.slotNumber,
+            batchCount = 1,
+            sharedRemark = normalizedRemark,
+        )
+        val nextSeedVersion = existingSeed.seedVersion + 1
+        val preservedProfile = existingSeed.virtualDeviceProfile
+        val sourceIconPng = platformGateway.loadAppIconPng(sourceApp.packageName)
+
+        val artifact = buildSignedCloneArtifact(
+            sourceApp = sourceApp,
+            slotNumber = existingSeed.slotNumber,
+            cloneDisplayName = updatedDisplayName,
+            customRemark = normalizedRemark,
+            sourceIconPng = sourceIconPng,
+            seedVersion = nextSeedVersion,
+            virtualDeviceProfileOverride = preservedProfile,
+            preserveNullProfileIfLegacy = preservedProfile == null,
+            wipeDataOnApply = false,
+        )
+        val outcome = dispatchInstall(artifact.apkFile, artifact.clonePackageName)
+        return CloneOperationResult(
+            sourcePackageName = sourceApp.packageName,
+            clonePackageName = artifact.clonePackageName,
+            slotNumber = existingSeed.slotNumber,
+            displayName = updatedDisplayName,
+            remark = normalizedRemark,
+            apkFile = artifact.apkFile,
+            signingCertificateSha256 = artifact.signingCertificateSha256,
+            virtualDeviceProfile = artifact.virtualDeviceProfile,
+            previousVirtualDeviceProfile = preservedProfile,
+            seedVersion = nextSeedVersion,
+            installMode = outcome.mode,
+            succeeded = outcome.succeeded,
+            dataClearMode = DataClearMode.NONE,
+            errorMessage = if (outcome.succeeded) null else outcome.message,
+        )
+    }
+
+    fun resetCloneDevice(clonePackageName: String): CloneOperationResult {
+        val allInstalled = platformGateway.listInstalledApps()
+        val (_, existingSeed) = resolveInstalledClone(clonePackageName, allInstalled)
+        val sourceApp = resolveCompatibleSourceApp(existingSeed.targetPackageName, allInstalled)
+        val preservedRemark = existingSeed.customRemark?.trim()?.takeIf { it.isNotEmpty() }
+        val displayName = if (preservedRemark != null) {
+            existingSeed.cloneDisplayName
+        } else {
+            formatCloneDisplayName(
+                sourceDisplayName = sourceApp.displayName,
+                slotNumber = existingSeed.slotNumber,
+                batchCount = 1,
+                sharedRemark = null,
+            )
+        }
+        val previousProfile = existingSeed.virtualDeviceProfile
+        var freshProfile = StubRuntime.generateVirtualDeviceProfile()
+        var attempts = 0
+        while (
+            previousProfile != null &&
+            (freshProfile.androidId == previousProfile.androidId || freshProfile.oaid == previousProfile.oaid) &&
+            attempts < 4
+        ) {
+            freshProfile = StubRuntime.generateVirtualDeviceProfile()
+            attempts++
+        }
+
+        val nextSeedVersion = existingSeed.seedVersion + 1
+        val sourceIconPng = platformGateway.loadAppIconPng(sourceApp.packageName)
+
+        val artifact = buildSignedCloneArtifact(
+            sourceApp = sourceApp,
+            slotNumber = existingSeed.slotNumber,
+            cloneDisplayName = displayName,
+            customRemark = preservedRemark,
+            sourceIconPng = sourceIconPng,
+            seedVersion = nextSeedVersion,
+            virtualDeviceProfileOverride = freshProfile,
+            wipeDataOnApply = true,
+        )
+
+        val installOutcome = dispatchInstall(artifact.apkFile, artifact.clonePackageName)
+        if (!installOutcome.succeeded) {
+            return CloneOperationResult(
+                sourcePackageName = sourceApp.packageName,
+                clonePackageName = artifact.clonePackageName,
+                slotNumber = existingSeed.slotNumber,
+                displayName = displayName,
+                remark = preservedRemark,
+                apkFile = artifact.apkFile,
+                signingCertificateSha256 = artifact.signingCertificateSha256,
+                virtualDeviceProfile = freshProfile,
+                previousVirtualDeviceProfile = previousProfile,
+                seedVersion = nextSeedVersion,
+                installMode = installOutcome.mode,
+                succeeded = false,
+                dataClearMode = DataClearMode.NONE,
+                errorMessage = installOutcome.message,
+            )
+        }
+
+        val shizuku = privilegedInstaller
+        val clearedByShizuku = if (shizuku != null && shizuku.status() == ShizukuStatus.READY) {
+            runCatching { shizuku.clearAppDataSilently(artifact.clonePackageName) }
+                .getOrNull()
+                ?.succeeded == true
+        } else {
+            false
+        }
+        val dataClearMode = if (clearedByShizuku) {
+            DataClearMode.SHIZUKU_PM_CLEAR
+        } else {
+            DataClearMode.DEFERRED_SELF_WIPE
+        }
+
+        return CloneOperationResult(
+            sourcePackageName = sourceApp.packageName,
+            clonePackageName = artifact.clonePackageName,
+            slotNumber = existingSeed.slotNumber,
+            displayName = displayName,
+            remark = preservedRemark,
+            apkFile = artifact.apkFile,
+            signingCertificateSha256 = artifact.signingCertificateSha256,
+            virtualDeviceProfile = freshProfile,
+            previousVirtualDeviceProfile = previousProfile,
+            seedVersion = nextSeedVersion,
+            installMode = installOutcome.mode,
+            succeeded = true,
+            dataClearMode = dataClearMode,
+            errorMessage = null,
+        )
+    }
+
+    fun upgradeClonesForSource(
+        sourcePackageName: String,
+        onProgress: (BatchLifecycleProgress) -> Unit = {},
+    ): BatchUpgradeResult {
+        val allInstalled = platformGateway.listInstalledApps()
+        val sourceApp = resolveCompatibleSourceApp(sourcePackageName, allInstalled)
+        val targetClones = findInstalledClonesForSource(sourcePackageName, allInstalled)
+        val initialMode = currentInstallMode()
+
+        if (targetClones.isEmpty()) {
+            return BatchUpgradeResult(
+                sourcePackageName = sourceApp.packageName,
+                totalCount = 0,
+                items = emptyList(),
+                installModeUsed = initialMode,
+                fellBackToSystemInstaller = false,
+            )
+        }
+
+        if (initialMode == InstallMode.SYSTEM_INSTALLER && !platformGateway.canRequestSystemInstalls()) {
+            platformGateway.openInstallPermissionSettings()
+            val failedItems = targetClones.map { (_, seed) ->
+                CloneOperationResult(
+                    sourcePackageName = sourceApp.packageName,
+                    clonePackageName = seed.clonePackageName,
+                    slotNumber = seed.slotNumber,
+                    displayName = seed.cloneDisplayName,
+                    remark = seed.customRemark,
+                    apkFile = null,
+                    signingCertificateSha256 = null,
+                    virtualDeviceProfile = seed.virtualDeviceProfile,
+                    previousVirtualDeviceProfile = seed.virtualDeviceProfile,
+                    seedVersion = seed.seedVersion,
+                    installMode = InstallMode.SYSTEM_INSTALLER,
+                    succeeded = false,
+                    dataClearMode = DataClearMode.NONE,
+                    errorMessage = "请先授予「安装未知应用」权限后再执行无损覆盖升级",
+                )
+            }
+            return BatchUpgradeResult(
+                sourcePackageName = sourceApp.packageName,
+                totalCount = targetClones.size,
+                items = failedItems,
+                installModeUsed = InstallMode.SYSTEM_INSTALLER,
+                fellBackToSystemInstaller = false,
+            )
+        }
+
+        val sourceIconPng = platformGateway.loadAppIconPng(sourceApp.packageName)
+        val results = ArrayList<CloneOperationResult>(targetClones.size)
+
+        for ((index, entry) in targetClones.withIndex()) {
+            val (installedClone, seed) = entry
+            val oneBasedIndex = index + 1
+            val preservedRemark = seed.customRemark?.trim()?.takeIf { it.isNotEmpty() }
+            val displayName = if (preservedRemark != null) {
+                seed.cloneDisplayName
+            } else {
+                formatCloneDisplayName(
+                    sourceDisplayName = sourceApp.displayName,
+                    slotNumber = seed.slotNumber,
+                    batchCount = 1,
+                    sharedRemark = null,
+                )
+            }
+            val nextSeedVersion = seed.seedVersion + 1
+            val plannedMode = currentInstallMode()
+
+            onProgress(
+                BatchLifecycleProgress(
+                    operation = BatchLifecycleOperation.OVERLAY_UPGRADE,
+                    currentIndex = oneBasedIndex,
+                    totalCount = targetClones.size,
+                    slotNumber = seed.slotNumber,
+                    clonePackageName = installedClone.packageName,
+                    cloneDisplayName = displayName,
+                    stage = BatchLifecycleStage.PROCESSING,
+                    installMode = plannedMode,
+                    message = "[$oneBasedIndex/${targetClones.size}] 正在无损覆盖升级「$displayName」（保留登录态与虚拟设备档案）…",
+                ),
+            )
+
+            val buildResult = runCatching {
+                buildSignedCloneArtifact(
+                    sourceApp = sourceApp,
+                    slotNumber = seed.slotNumber,
+                    cloneDisplayName = displayName,
+                    customRemark = preservedRemark,
+                    sourceIconPng = sourceIconPng,
+                    seedVersion = nextSeedVersion,
+                    virtualDeviceProfileOverride = seed.virtualDeviceProfile,
+                    preserveNullProfileIfLegacy = seed.virtualDeviceProfile == null,
+                    wipeDataOnApply = false,
+                )
+            }
+
+            if (buildResult.isFailure) {
+                val errMsg = buildResult.exceptionOrNull()?.message ?: "构建覆盖升级安装包失败"
+                val failed = CloneOperationResult(
+                    sourcePackageName = sourceApp.packageName,
+                    clonePackageName = installedClone.packageName,
+                    slotNumber = seed.slotNumber,
+                    displayName = displayName,
+                    remark = preservedRemark,
+                    apkFile = null,
+                    signingCertificateSha256 = null,
+                    virtualDeviceProfile = seed.virtualDeviceProfile,
+                    previousVirtualDeviceProfile = seed.virtualDeviceProfile,
+                    seedVersion = nextSeedVersion,
+                    installMode = plannedMode,
+                    succeeded = false,
+                    dataClearMode = DataClearMode.NONE,
+                    errorMessage = errMsg,
+                )
+                results += failed
+                onProgress(
+                    BatchLifecycleProgress(
+                        operation = BatchLifecycleOperation.OVERLAY_UPGRADE,
+                        currentIndex = oneBasedIndex,
+                        totalCount = targetClones.size,
+                        slotNumber = seed.slotNumber,
+                        clonePackageName = installedClone.packageName,
+                        cloneDisplayName = displayName,
+                        stage = BatchLifecycleStage.FAILED_ITEM,
+                        installMode = plannedMode,
+                        message = "[$oneBasedIndex/${targetClones.size}] 「$displayName」覆盖升级构建失败：$errMsg",
+                    ),
+                )
+                continue
+            }
+
+            val artifact = buildResult.getOrThrow()
+            val outcome = dispatchInstall(artifact.apkFile, artifact.clonePackageName)
+            val opResult = CloneOperationResult(
+                sourcePackageName = sourceApp.packageName,
+                clonePackageName = artifact.clonePackageName,
+                slotNumber = seed.slotNumber,
+                displayName = displayName,
+                remark = preservedRemark,
+                apkFile = artifact.apkFile,
+                signingCertificateSha256 = artifact.signingCertificateSha256,
+                virtualDeviceProfile = artifact.virtualDeviceProfile,
+                previousVirtualDeviceProfile = seed.virtualDeviceProfile,
+                seedVersion = nextSeedVersion,
+                installMode = outcome.mode,
+                succeeded = outcome.succeeded,
+                dataClearMode = DataClearMode.NONE,
+                errorMessage = if (outcome.succeeded) null else outcome.message,
+            )
+            results += opResult
+
+            onProgress(
+                BatchLifecycleProgress(
+                    operation = BatchLifecycleOperation.OVERLAY_UPGRADE,
+                    currentIndex = oneBasedIndex,
+                    totalCount = targetClones.size,
+                    slotNumber = seed.slotNumber,
+                    clonePackageName = artifact.clonePackageName,
+                    cloneDisplayName = displayName,
+                    stage = if (outcome.succeeded) BatchLifecycleStage.COMPLETED_ITEM else BatchLifecycleStage.FAILED_ITEM,
+                    installMode = outcome.mode,
+                    message = if (outcome.succeeded) {
+                        "[$oneBasedIndex/${targetClones.size}] 已无损同步「$displayName」（槽位 #${seed.slotNumber}）"
+                    } else {
+                        "[$oneBasedIndex/${targetClones.size}] 「$displayName」覆盖安装未完成：${outcome.message ?: "请检查安装权限"}"
+                    },
+                ),
+            )
+        }
+
+        val usedSystemInstaller = results.any { it.installMode == InstallMode.SYSTEM_INSTALLER }
+        val usedShizukuSilent = results.any { it.installMode == InstallMode.SHIZUKU_SILENT }
+        val resolvedMode = when {
+            usedSystemInstaller -> InstallMode.SYSTEM_INSTALLER
+            usedShizukuSilent -> InstallMode.SHIZUKU_SILENT
+            else -> initialMode
+        }
+        return BatchUpgradeResult(
+            sourcePackageName = sourceApp.packageName,
+            totalCount = targetClones.size,
+            items = results,
+            installModeUsed = resolvedMode,
+            fellBackToSystemInstaller = initialMode == InstallMode.SHIZUKU_SILENT && usedSystemInstaller,
+        )
+    }
+
+    fun uninstallClone(clonePackageName: String): UninstallItemResult {
+        require(clonePackageName.startsWith(CLONE_PACKAGE_PREFIX)) {
+            "仅支持卸载由 InfiniteCloner 创建的分身实例：$clonePackageName"
+        }
+        val allInstalled = platformGateway.listInstalledApps()
+        val installed = allInstalled.firstOrNull { it.packageName == clonePackageName }
+        val seed = installed?.let { readCloneSeedFromApk(it.baseApkPath) }
+        val slotNumber = seed?.slotNumber ?: parseSlotNumberFromPackageName(clonePackageName) ?: 0
+        val displayName = installed?.displayName?.takeIf { it.isNotBlank() && it != clonePackageName }
+            ?: seed?.cloneDisplayName
+            ?: clonePackageName
+
+        val outcome = dispatchUninstall(clonePackageName)
+        if (outcome.succeeded) {
+            cleanupCachedCloneApk(clonePackageName)
+        }
+        return UninstallItemResult(
+            clonePackageName = clonePackageName,
+            slotNumber = slotNumber,
+            displayName = displayName,
+            installMode = outcome.mode,
+            succeeded = outcome.succeeded,
+            errorMessage = if (outcome.succeeded) null else outcome.message,
+        )
+    }
+
+    fun uninstallClonesForSource(
+        sourcePackageName: String,
+        onProgress: (BatchLifecycleProgress) -> Unit = {},
+    ): BatchUninstallResult {
+        val allInstalled = platformGateway.listInstalledApps()
+        val targetClones = findInstalledClonesForSource(sourcePackageName, allInstalled)
+        val initialMode = currentInstallMode()
+
+        if (targetClones.isEmpty()) {
+            return BatchUninstallResult(
+                sourcePackageName = sourcePackageName,
+                totalCount = 0,
+                items = emptyList(),
+                installModeUsed = initialMode,
+                fellBackToSystemInstaller = false,
+            )
+        }
+
+        val results = ArrayList<UninstallItemResult>(targetClones.size)
+        for ((index, entry) in targetClones.withIndex()) {
+            val (installedClone, seed) = entry
+            val oneBasedIndex = index + 1
+            val displayName = installedClone.displayName.takeIf { it.isNotBlank() && it != installedClone.packageName }
+                ?: seed.cloneDisplayName
+            val plannedMode = currentInstallMode()
+            val actionLabel = if (plannedMode == InstallMode.SHIZUKU_SILENT) {
+                "正在通过 Shizuku 静默卸载"
+            } else {
+                "正在调起系统卸载确认"
+            }
+
+            onProgress(
+                BatchLifecycleProgress(
+                    operation = BatchLifecycleOperation.UNINSTALL,
+                    currentIndex = oneBasedIndex,
+                    totalCount = targetClones.size,
+                    slotNumber = seed.slotNumber,
+                    clonePackageName = installedClone.packageName,
+                    cloneDisplayName = displayName,
+                    stage = BatchLifecycleStage.PROCESSING,
+                    installMode = plannedMode,
+                    message = "[$oneBasedIndex/${targetClones.size}] $actionLabel「$displayName」（槽位 #${seed.slotNumber}）…",
+                ),
+            )
+
+            val outcome = dispatchUninstall(installedClone.packageName)
+            if (outcome.succeeded) {
+                cleanupCachedCloneApk(installedClone.packageName)
+            }
+            val itemResult = UninstallItemResult(
+                clonePackageName = installedClone.packageName,
+                slotNumber = seed.slotNumber,
+                displayName = displayName,
+                installMode = outcome.mode,
+                succeeded = outcome.succeeded,
+                errorMessage = if (outcome.succeeded) null else outcome.message,
+            )
+            results += itemResult
+
+            onProgress(
+                BatchLifecycleProgress(
+                    operation = BatchLifecycleOperation.UNINSTALL,
+                    currentIndex = oneBasedIndex,
+                    totalCount = targetClones.size,
+                    slotNumber = seed.slotNumber,
+                    clonePackageName = installedClone.packageName,
+                    cloneDisplayName = displayName,
+                    stage = if (outcome.succeeded) BatchLifecycleStage.COMPLETED_ITEM else BatchLifecycleStage.FAILED_ITEM,
+                    installMode = outcome.mode,
+                    message = if (outcome.succeeded) {
+                        "[$oneBasedIndex/${targetClones.size}] 已卸载「$displayName」（槽位 #${seed.slotNumber}）"
+                    } else {
+                        "[$oneBasedIndex/${targetClones.size}] 「$displayName」卸载未完成：${outcome.message ?: "已取消或失败"}"
+                    },
+                ),
+            )
+        }
+
+        val usedSystemUninstaller = results.any { it.installMode == InstallMode.SYSTEM_INSTALLER }
+        val usedShizukuSilent = results.any { it.installMode == InstallMode.SHIZUKU_SILENT }
+        val resolvedMode = when {
+            usedSystemUninstaller -> InstallMode.SYSTEM_INSTALLER
+            usedShizukuSilent -> InstallMode.SHIZUKU_SILENT
+            else -> initialMode
+        }
+        return BatchUninstallResult(
+            sourcePackageName = sourcePackageName,
+            totalCount = targetClones.size,
+            items = results,
+            installModeUsed = resolvedMode,
+            fellBackToSystemInstaller = initialMode == InstallMode.SHIZUKU_SILENT && usedSystemUninstaller,
+        )
+    }
+
     fun createClone(
         sourcePackageName: String,
         slotNumber: Int = 1,
@@ -99,7 +638,7 @@ class CloneOrchestrator(
             apkFile = artifact.apkFile,
             signingCertificateSha256 = artifact.signingCertificateSha256,
             installDispatched = outcome.succeeded,
-            virtualDeviceProfile = artifact.virtualDeviceProfile,
+            virtualDeviceProfile = requireNotNull(artifact.virtualDeviceProfile),
             remark = normalizedRemark,
             installMode = outcome.mode,
         )
@@ -241,7 +780,7 @@ class CloneOrchestrator(
                 apkFile = artifact.apkFile,
                 signingCertificateSha256 = artifact.signingCertificateSha256,
                 installDispatched = outcome.succeeded,
-                virtualDeviceProfile = artifact.virtualDeviceProfile,
+                virtualDeviceProfile = requireNotNull(artifact.virtualDeviceProfile),
                 remark = sharedRemark,
                 installMode = outcome.mode,
             )
@@ -311,12 +850,43 @@ class CloneOrchestrator(
         return sourceApp
     }
 
+    private fun resolveInstalledClone(
+        clonePackageName: String,
+        installedApps: List<InstalledSourceApp>,
+    ): Pair<InstalledSourceApp, CloneSeed> {
+        require(clonePackageName.startsWith(CLONE_PACKAGE_PREFIX)) {
+            "目标包名不是 InfiniteCloner 分身实例：$clonePackageName"
+        }
+        val installed = installedApps.firstOrNull { it.packageName == clonePackageName }
+            ?: throw IllegalArgumentException("未找到已安装的分身实例：$clonePackageName")
+        val seed = readCloneSeedFromApk(installed.baseApkPath)
+            ?: throw IllegalStateException("无法读取分身实例「$clonePackageName」的配置种子（ic_clone_seed.json）")
+        return installed to seed
+    }
+
+    private fun findInstalledClonesForSource(
+        sourcePackageName: String,
+        installedApps: List<InstalledSourceApp>,
+    ): List<Pair<InstalledSourceApp, CloneSeed>> {
+        return installedApps
+            .filter { it.packageName.startsWith(CLONE_PACKAGE_PREFIX) }
+            .mapNotNull { installed ->
+                val seed = readCloneSeedFromApk(installed.baseApkPath) ?: return@mapNotNull null
+                if (seed.targetPackageName == sourcePackageName) installed to seed else null
+            }
+            .sortedBy { it.second.slotNumber }
+    }
+
     private fun buildSignedCloneArtifact(
         sourceApp: InstalledSourceApp,
         slotNumber: Int,
         cloneDisplayName: String,
         customRemark: String?,
         sourceIconPng: ByteArray?,
+        seedVersion: Int = 1,
+        virtualDeviceProfileOverride: VirtualDeviceProfile? = null,
+        preserveNullProfileIfLegacy: Boolean = false,
+        wipeDataOnApply: Boolean = false,
     ): BuiltCloneArtifact {
         val clonePackageName = buildClonePackageName(sourceApp.packageName, slotNumber)
         val signingMaterial = signingKeyStore.getOrCreate()
@@ -328,10 +898,14 @@ class CloneOrchestrator(
             requestedPermissions = sourceApp.requestedPermissions,
             foregroundServiceTypes = safeForegroundServiceTypes,
         )
-        val virtualDeviceProfile = StubRuntime.generateVirtualDeviceProfile()
+        val virtualDeviceProfile = when {
+            virtualDeviceProfileOverride != null -> virtualDeviceProfileOverride
+            preserveNullProfileIfLegacy -> null
+            else -> StubRuntime.generateVirtualDeviceProfile()
+        }
         val seedJson = CloneSeedCodec.encode(
             CloneSeed(
-                seedVersion = 1,
+                seedVersion = seedVersion,
                 targetPackageName = sourceApp.packageName,
                 sourceDisplayName = sourceApp.displayName,
                 clonePackageName = clonePackageName,
@@ -341,6 +915,7 @@ class CloneOrchestrator(
                 createdAtEpochMs = System.currentTimeMillis(),
                 virtualDeviceProfile = virtualDeviceProfile,
                 customRemark = customRemark,
+                wipeDataOnApply = wipeDataOnApply,
             ),
         )
 
@@ -389,12 +964,78 @@ class CloneOrchestrator(
         )
     }
 
+    private fun dispatchUninstall(clonePackageName: String): InstallOutcome {
+        val shizuku = privilegedInstaller
+        if (shizuku != null && shizuku.status() == ShizukuStatus.READY) {
+            val silentAttempt = runCatching {
+                shizuku.uninstallSilently(clonePackageName)
+            }
+            val outcome = silentAttempt.getOrNull()
+            if (outcome != null && !outcome.requiresFallback) {
+                return outcome.copy(mode = InstallMode.SHIZUKU_SILENT)
+            }
+        }
+
+        val dispatched = platformGateway.requestUninstallPackage(clonePackageName)
+        return InstallOutcome(
+            succeeded = dispatched,
+            mode = InstallMode.SYSTEM_INSTALLER,
+            message = if (dispatched) null else "系统卸载器未完成卸载或用户取消操作",
+        )
+    }
+
+    private fun cleanupCachedCloneApk(clonePackageName: String) {
+        val cachedApk = File(File(storageDir, "apks"), "$clonePackageName.apk")
+        if (cachedApk.isFile) {
+            runCatching { cachedApk.delete() }
+        }
+    }
+
+    private fun parseSlotNumberFromPackageName(clonePackageName: String): Int? {
+        val markerIdx = clonePackageName.lastIndexOf(".s")
+        if (markerIdx < 0) return null
+        return clonePackageName.substring(markerIdx + 2).toIntOrNull()?.takeIf { it >= 1 }
+    }
+
     private data class BuiltCloneArtifact(
         val clonePackageName: String,
         val apkFile: File,
         val signingCertificateSha256: String,
-        val virtualDeviceProfile: com.infinitecloner.core.runtime.VirtualDeviceProfile,
+        val virtualDeviceProfile: VirtualDeviceProfile?,
     )
+
+    private fun readCloneSeedFromApk(apkFile: File): CloneSeed? {
+        if (!apkFile.isFile) return null
+        return runCatching {
+            ZipFile(apkFile).use { zip ->
+                val entry = zip.getEntry(CLONE_SEED_ASSET_ENTRY) ?: return null
+                val json = zip.getInputStream(entry).bufferedReader(Charsets.UTF_8).use { it.readText() }
+                CloneSeedCodec.decode(json)
+            }
+        }.getOrNull()
+    }
+
+    private fun evaluateVersionSync(
+        installedClone: InstalledSourceApp,
+        seed: CloneSeed,
+        sourceApp: InstalledSourceApp?,
+    ): Triple<CloneVersionSyncStatus, List<String>, Int> {
+        if (sourceApp == null) {
+            return Triple(CloneVersionSyncStatus.SOURCE_MISSING, emptyList(), 0)
+        }
+        val safeSourceFgs = sourceApp.foregroundServiceTypes and FGS_TYPE_SPECIAL_USE.inv()
+        val requiredPermissions = buildMirroredPermissions(sourceApp.requestedPermissions, safeSourceFgs)
+        val existingPermissions = installedClone.requestedPermissions.toSet()
+        val addedPermissions = requiredPermissions.filterNot { it in existingPermissions }
+        val addedFgs = safeSourceFgs and installedClone.foregroundServiceTypes.inv()
+
+        val status = when {
+            addedPermissions.isNotEmpty() || addedFgs != 0 -> CloneVersionSyncStatus.NEEDS_OVERLAY_UPGRADE
+            sourceApp.versionCode > seed.sourceVersionCode -> CloneVersionSyncStatus.AUTO_HOT_SYNCED
+            else -> CloneVersionSyncStatus.SYNCED
+        }
+        return Triple(status, addedPermissions, addedFgs)
+    }
 
     private fun findOccupiedSlotsInPackages(
         sourcePackageName: String,
@@ -455,6 +1096,14 @@ class CloneOrchestrator(
         const val MANAGER_PACKAGE_NAME = "com.infinitecloner.manager"
         const val CLONE_PACKAGE_PREFIX = "com.infinitecloner.clone."
         const val STUB_TEMPLATE_PACKAGE = "com.infinitecloner.stub.template"
+        private const val CLONE_SEED_ASSET_ENTRY = "assets/ic_clone_seed.json"
+
+        fun formatVirtualDeviceProfileDigest(profile: VirtualDeviceProfile?): String {
+            if (profile == null) return "独立设备档案（首次启动生成）"
+            val shortAndroidId = profile.androidId.take(6).uppercase()
+            val shortOaid = profile.oaid.take(8).uppercase()
+            return "ID:$shortAndroidId · OAID:$shortOaid"
+        }
 
         private const val FGS_TYPE_SPECIAL_USE = 0x40000000
 

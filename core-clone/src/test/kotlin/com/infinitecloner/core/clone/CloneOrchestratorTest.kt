@@ -864,6 +864,511 @@ class CloneOrchestratorTest {
         assertTrue("Must not dispatch install intents when install permission is missing", noPermGateway.installRequests.isEmpty())
     }
 
+    @Test
+    fun groupsInstalledClonesBySourceWithProfileDigestVersionSyncStatusLaunchAndKeepAlive() {
+        val ulearningApk = createDummyApk("grp_ulearning.apk", entries = listOf("classes.dex", "lib/arm64-v8a/liba.so"))
+        val viaApk = createDummyApk("grp_via.apk", entries = listOf("classes.dex"))
+        val orphanSourceApk = createDummyApk("grp_orphan.apk", entries = listOf("classes.dex"))
+        val stubFixture = loadStubTemplateFixture()
+
+        val gateway = FakeClonePlatformGateway(
+            apps = mutableListOf(
+                InstalledSourceApp(
+                    packageName = "cn.ulearning.yxy",
+                    displayName = "优学院",
+                    versionName = "1.9.85",
+                    versionCode = 100L,
+                    baseApkPath = ulearningApk,
+                    requestedPermissions = listOf("android.permission.INTERNET", "android.permission.CAMERA"),
+                    foregroundServiceTypes = 0x00000008, // location
+                ),
+                InstalledSourceApp(
+                    packageName = "mark.via",
+                    displayName = "Via",
+                    versionName = "6.8.0",
+                    versionCode = 200L,
+                    baseApkPath = viaApk,
+                    requestedPermissions = listOf("android.permission.INTERNET"),
+                ),
+                InstalledSourceApp(
+                    packageName = "com.example.removed",
+                    displayName = "已卸载源应用",
+                    versionName = "1.0.0",
+                    versionCode = 10L,
+                    baseApkPath = orphanSourceApk,
+                ),
+            ),
+            autoRegisterInstalledClones = true,
+        )
+
+        val orchestrator = CloneOrchestrator(
+            platformGateway = gateway,
+            storageDir = tempFolder.newFolder("grouped_overview_storage"),
+            stubTemplateApkProvider = { stubFixture },
+        )
+
+        val ul1 = orchestrator.createClone("cn.ulearning.yxy", slotNumber = 1, remark = "张三主号")
+        val ul2 = orchestrator.createClone("cn.ulearning.yxy", slotNumber = 2)
+        val via1 = orchestrator.createClone("mark.via", slotNumber = 1, remark = "小号浏览器")
+        val orphan1 = orchestrator.createClone("com.example.removed", slotNumber = 1)
+
+        // Simulate source app changes:
+        // 1) 优学院 major update adds RECORD_AUDIO permission & microphone FGS -> NEEDS_OVERLAY_UPGRADE
+        gateway.updateInstalledApp("cn.ulearning.yxy") {
+            it.copy(
+                versionName = "2.0.0",
+                versionCode = 200L,
+                requestedPermissions = it.requestedPermissions + "android.permission.RECORD_AUDIO",
+                foregroundServiceTypes = it.foregroundServiceTypes or 0x00000080, // microphone
+            )
+        }
+        // 2) Via minor update bumps versionCode only without new permissions/FGS -> AUTO_HOT_SYNCED
+        gateway.updateInstalledApp("mark.via") {
+            it.copy(versionName = "6.8.1", versionCode = 201L)
+        }
+        // 3) com.example.removed is uninstalled -> SOURCE_MISSING
+        gateway.removeInstalledApp("com.example.removed")
+
+        val groups = orchestrator.listInstalledCloneGroups()
+        assertEquals(3, groups.size)
+
+        // Group needing overlay upgrade is surfaced first
+        val ulGroup = groups.single { it.sourcePackageName == "cn.ulearning.yxy" }
+        assertEquals(ulGroup, groups.first())
+        assertEquals("优学院", ulGroup.sourceDisplayName)
+        assertEquals("2.0.0", ulGroup.sourceVersionName)
+        assertTrue(ulGroup.isSourceInstalled)
+        assertTrue(ulGroup.needsOverlayUpgrade)
+        assertTrue(ulGroup.hasVersionUpdate)
+        assertEquals(2, ulGroup.pendingUpgradeCount)
+        assertEquals(listOf(1, 2), ulGroup.clones.map { it.slotNumber })
+
+        val ulClone1 = ulGroup.clones[0]
+        assertEquals(ul1.clonePackageName, ulClone1.clonePackageName)
+        assertEquals("张三主号", ulClone1.remark)
+        assertEquals("张三主号", ulClone1.displayName)
+        assertEquals(CloneVersionSyncStatus.NEEDS_OVERLAY_UPGRADE, ulClone1.syncStatus)
+        assertTrue("Expected RECORD_AUDIO in addedPermissions", "android.permission.RECORD_AUDIO" in ulClone1.addedPermissions)
+        assertTrue(
+            "Expected FOREGROUND_SERVICE_MICROPHONE in addedPermissions",
+            "android.permission.FOREGROUND_SERVICE_MICROPHONE" in ulClone1.addedPermissions,
+        )
+        assertEquals(0x00000080, ulClone1.addedForegroundServiceTypes)
+        assertEquals(ul1.virtualDeviceProfile, ulClone1.virtualDeviceProfile)
+        assertTrue(ulClone1.profileDigest.contains(ul1.virtualDeviceProfile.androidId.take(6).uppercase()))
+        assertTrue(ulClone1.profileDigest.contains(ul1.virtualDeviceProfile.oaid.take(8).uppercase()))
+        assertNotEquals(ulGroup.clones[0].profileDigest, ulGroup.clones[1].profileDigest)
+        assertEquals(ul2.clonePackageName, ulGroup.clones[1].clonePackageName)
+
+        // Via group shows AUTO_HOT_SYNCED
+        val viaGroup = groups.single { it.sourcePackageName == "mark.via" }
+        assertFalse(viaGroup.needsOverlayUpgrade)
+        assertTrue(viaGroup.hasVersionUpdate)
+        assertEquals(CloneVersionSyncStatus.AUTO_HOT_SYNCED, viaGroup.clones.single().syncStatus)
+        assertEquals(via1.clonePackageName, viaGroup.clones.single().clonePackageName)
+
+        // Orphan group shows SOURCE_MISSING
+        val orphanGroup = groups.single { it.sourcePackageName == "com.example.removed" }
+        assertFalse(orphanGroup.isSourceInstalled)
+        assertEquals(CloneVersionSyncStatus.SOURCE_MISSING, orphanGroup.clones.single().syncStatus)
+        assertEquals(orphan1.clonePackageName, orphanGroup.clones.single().clonePackageName)
+
+        // Search filter matches by remark, source display name, or package name
+        assertEquals(listOf("cn.ulearning.yxy"), orchestrator.listInstalledCloneGroups("张三").map { it.sourcePackageName })
+        assertEquals(listOf("mark.via"), orchestrator.listInstalledCloneGroups("小号浏览器").map { it.sourcePackageName })
+
+        // Launch & OriginOS keep-alive/permissions settings delegate to exact clone package
+        assertTrue(orchestrator.launchClone(ul1.clonePackageName))
+        assertEquals(listOf(ul1.clonePackageName), gateway.launchedPackages)
+        assertTrue(orchestrator.openCloneKeepAliveSettings(ul1.clonePackageName))
+        assertEquals(listOf(ul1.clonePackageName), gateway.keepAliveSettingsPackages)
+    }
+
+    @Test
+    fun updatesRemarkAndPerformsLosslessMajorVersionOverlayUpgradePreservingProfileAndData() {
+        val ulearningApk = createDummyApk("upg_ulearning.apk", entries = listOf("classes.dex", "lib/arm64-v8a/liba.so"))
+        val stubFixture = loadStubTemplateFixture()
+
+        val gateway = FakeClonePlatformGateway(
+            apps = listOf(
+                InstalledSourceApp(
+                    packageName = "cn.ulearning.yxy",
+                    displayName = "优学院",
+                    versionName = "1.9.85",
+                    versionCode = 100L,
+                    baseApkPath = ulearningApk,
+                    requestedPermissions = listOf("android.permission.INTERNET", "android.permission.CAMERA"),
+                    foregroundServiceTypes = 0x00000008, // location
+                ),
+            ),
+            icons = mapOf("cn.ulearning.yxy" to createSolidPngBytes(96, 96, 0x2563EB)),
+            autoRegisterInstalledClones = true,
+        )
+        val shizuku = FakePrivilegedApkInstaller(
+            currentStatus = ShizukuStatus.READY,
+            onInstall = { apkFile, clonePkg ->
+                gateway.registerInstalledApk(apkFile, clonePkg)
+                InstallOutcome(succeeded = true, mode = InstallMode.SHIZUKU_SILENT)
+            },
+        )
+
+        val orchestrator = CloneOrchestrator(
+            platformGateway = gateway,
+            storageDir = tempFolder.newFolder("lossless_upgrade_storage"),
+            stubTemplateApkProvider = { stubFixture },
+            privilegedInstaller = shizuku,
+        )
+
+        val slot1 = orchestrator.createClone("cn.ulearning.yxy", slotNumber = 1, remark = "张三主号")
+        val slot2 = orchestrator.createClone("cn.ulearning.yxy", slotNumber = 2)
+        val originalProfile1 = slot1.virtualDeviceProfile
+        val originalProfile2 = slot2.virtualDeviceProfile
+        val originalCert = slot1.signingCertificateSha256
+
+        // 1. Update remark on slot #1 -> overlays in-place without changing VirtualDeviceProfile or triggering data wipe
+        val remarkUpdated = orchestrator.updateCloneRemark(slot1.clonePackageName, "  李四的新备注  ")
+        assertTrue(remarkUpdated.succeeded)
+        assertEquals(slot1.clonePackageName, remarkUpdated.clonePackageName)
+        assertEquals("李四的新备注", remarkUpdated.displayName)
+        assertEquals("李四的新备注", remarkUpdated.remark)
+        assertEquals(originalCert, remarkUpdated.signingCertificateSha256)
+        assertEquals(originalProfile1, remarkUpdated.virtualDeviceProfile)
+        assertEquals(2, remarkUpdated.seedVersion)
+        assertEquals(DataClearMode.NONE, remarkUpdated.dataClearMode)
+        assertEquals(InstallMode.SHIZUKU_SILENT, remarkUpdated.installMode)
+
+        ZipFile(remarkUpdated.apkFile!!).use { zip ->
+            val manifest = BinaryManifestInspector.inspect(zip.getInputStream(zip.getEntry("AndroidManifest.xml")).readBytes())
+            assertEquals(slot1.clonePackageName, manifest.packageName)
+            assertEquals("李四的新备注", manifest.applicationLabel)
+            val seed = com.infinitecloner.core.runtime.CloneSeedCodec.decode(
+                zip.getInputStream(zip.getEntry("assets/ic_clone_seed.json")).bufferedReader(Charsets.UTF_8).readText(),
+            )
+            assertEquals(2, seed.seedVersion)
+            assertEquals(originalProfile1, seed.virtualDeviceProfile)
+            assertEquals("李四的新备注", seed.customRemark)
+            assertFalse("Remark update must NEVER wipe local data", seed.wipeDataOnApply)
+        }
+
+        // Clearing remark restores default "源应用名 #槽位" while preserving VirtualDeviceProfile
+        val remarkCleared = orchestrator.updateCloneRemark(slot1.clonePackageName, "   ")
+        assertTrue(remarkCleared.succeeded)
+        assertEquals("优学院 #1", remarkCleared.displayName)
+        assertEquals(null, remarkCleared.remark)
+        assertEquals(originalProfile1, remarkCleared.virtualDeviceProfile)
+        assertEquals(3, remarkCleared.seedVersion)
+
+        // Re-set a custom remark on slot #1 before major version upgrade so we verify upgrade keeps custom remarks too
+        val remarkedAgain = orchestrator.updateCloneRemark(slot1.clonePackageName, "王五课代表")
+        assertTrue(remarkedAgain.succeeded)
+
+        // 2. Source app major version update adds RECORD_AUDIO & microphone FGS
+        gateway.updateInstalledApp("cn.ulearning.yxy") {
+            it.copy(
+                versionName = "2.0.0",
+                versionCode = 200L,
+                requestedPermissions = it.requestedPermissions + listOf(
+                    "android.permission.RECORD_AUDIO",
+                    "android.permission.POST_NOTIFICATIONS",
+                ),
+                foregroundServiceTypes = it.foregroundServiceTypes or 0x00000080, // microphone
+            )
+        }
+        assertTrue(orchestrator.listInstalledCloneGroups().single().needsOverlayUpgrade)
+
+        val progressEvents = mutableListOf<BatchLifecycleProgress>()
+        val upgradeBatch = orchestrator.upgradeClonesForSource(
+            sourcePackageName = "cn.ulearning.yxy",
+            onProgress = { progressEvents += it },
+        )
+
+        assertEquals("cn.ulearning.yxy", upgradeBatch.sourcePackageName)
+        assertEquals(2, upgradeBatch.totalCount)
+        assertEquals(2, upgradeBatch.succeededCount)
+        assertEquals(0, upgradeBatch.failedCount)
+        assertEquals(InstallMode.SHIZUKU_SILENT, upgradeBatch.installModeUsed)
+        assertTrue(progressEvents.any { it.operation == BatchLifecycleOperation.OVERLAY_UPGRADE && it.stage == BatchLifecycleStage.COMPLETED_ITEM })
+
+        // Verify slot #1 & slot #2 kept exact VirtualDeviceProfile, remarks, signing key, and synced new permissions/FGS
+        val upg1 = upgradeBatch.items.single { it.slotNumber == 1 }
+        val upg2 = upgradeBatch.items.single { it.slotNumber == 2 }
+        assertEquals(originalProfile1, upg1.virtualDeviceProfile)
+        assertEquals(originalProfile2, upg2.virtualDeviceProfile)
+        assertEquals("王五课代表", upg1.displayName)
+        assertEquals("优学院 #2", upg2.displayName)
+        assertEquals(originalCert, upg1.signingCertificateSha256)
+        assertEquals(originalCert, upg2.signingCertificateSha256)
+
+        for (item in listOf(upg1, upg2)) {
+            val verify = ApkVerifier.Builder(item.apkFile!!)
+                .setMinCheckedPlatformVersion(24)
+                .setMaxCheckedPlatformVersion(35)
+                .build()
+                .verify()
+            assertTrue("Upgraded clone APK must verify V2/V3: ${verify.errors}", verify.isVerified)
+
+            ZipFile(item.apkFile!!).use { zip ->
+                val manifest = BinaryManifestInspector.inspect(zip.getInputStream(zip.getEntry("AndroidManifest.xml")).readBytes())
+                assertTrue("RECORD_AUDIO must be mirrored after upgrade", "android.permission.RECORD_AUDIO" in manifest.usesPermissions)
+                assertTrue("POST_NOTIFICATIONS must be mirrored after upgrade", "android.permission.POST_NOTIFICATIONS" in manifest.usesPermissions)
+                assertTrue(
+                    "FOREGROUND_SERVICE_MICROPHONE must be mirrored after upgrade",
+                    "android.permission.FOREGROUND_SERVICE_MICROPHONE" in manifest.usesPermissions,
+                )
+                val seed = com.infinitecloner.core.runtime.CloneSeedCodec.decode(
+                    zip.getInputStream(zip.getEntry("assets/ic_clone_seed.json")).bufferedReader(Charsets.UTF_8).readText(),
+                )
+                assertEquals(200L, seed.sourceVersionCode)
+                assertFalse("Lossless overlay upgrade must NOT wipe local data", seed.wipeDataOnApply)
+            }
+        }
+
+        // Group status is now fully SYNCED
+        val syncedGroup = orchestrator.listInstalledCloneGroups().single()
+        assertFalse(syncedGroup.needsOverlayUpgrade)
+        assertFalse(syncedGroup.hasVersionUpdate)
+        assertTrue(syncedGroup.clones.all { it.syncStatus == CloneVersionSyncStatus.SYNCED })
+    }
+
+    @Test
+    fun resetsSingleCloneDeviceIdentityAndDataWithoutAffectingSiblingClones() {
+        val sportApk = createDummyApk("reset_sport.apk", entries = listOf("classes.dex", "lib/arm64-v8a/libnesec.so"))
+        val stubFixture = loadStubTemplateFixture()
+
+        val gateway = FakeClonePlatformGateway(
+            apps = listOf(
+                InstalledSourceApp(
+                    packageName = "com.zjwh.android_wh_physicalfitness",
+                    displayName = "运动世界",
+                    versionName = "7.3.70",
+                    versionCode = 401L,
+                    baseApkPath = sportApk,
+                ),
+            ),
+            autoRegisterInstalledClones = true,
+        )
+        val shizuku = FakePrivilegedApkInstaller(
+            currentStatus = ShizukuStatus.READY,
+            onInstall = { apkFile, clonePkg ->
+                gateway.registerInstalledApk(apkFile, clonePkg)
+                InstallOutcome(succeeded = true, mode = InstallMode.SHIZUKU_SILENT)
+            },
+        )
+        val storageDir = tempFolder.newFolder("device_reset_storage")
+        val shizukuOrchestrator = CloneOrchestrator(
+            platformGateway = gateway,
+            storageDir = storageDir,
+            stubTemplateApkProvider = { stubFixture },
+            privilegedInstaller = shizuku,
+        )
+
+        val slot1 = shizukuOrchestrator.createClone("com.zjwh.android_wh_physicalfitness", slotNumber = 1, remark = "运动主号")
+        val slot2 = shizukuOrchestrator.createClone("com.zjwh.android_wh_physicalfitness", slotNumber = 2)
+        val oldProfile1 = slot1.virtualDeviceProfile
+        val oldProfile2 = slot2.virtualDeviceProfile
+
+        // 1. Shizuku mode: resets slot #1 -> rotates ANDROID_ID/OAID, overlays APK, executes silent pm clear
+        val reset1 = shizukuOrchestrator.resetCloneDevice(slot1.clonePackageName)
+        assertTrue(reset1.succeeded)
+        assertEquals(slot1.clonePackageName, reset1.clonePackageName)
+        assertEquals("运动主号", reset1.displayName)
+        assertEquals("运动主号", reset1.remark)
+        assertEquals(slot1.signingCertificateSha256, reset1.signingCertificateSha256)
+        assertEquals(InstallMode.SHIZUKU_SILENT, reset1.installMode)
+        assertEquals(DataClearMode.SHIZUKU_PM_CLEAR, reset1.dataClearMode)
+        assertEquals(listOf(slot1.clonePackageName), shizuku.clearedPackages)
+        assertEquals(oldProfile1, reset1.previousVirtualDeviceProfile)
+        assertNotNull(reset1.virtualDeviceProfile)
+        assertNotEquals(oldProfile1.androidId, reset1.virtualDeviceProfile!!.androidId)
+        assertNotEquals(oldProfile1.oaid, reset1.virtualDeviceProfile!!.oaid)
+        assertEquals(2, reset1.seedVersion)
+
+        val verify1 = ApkVerifier.Builder(reset1.apkFile!!)
+            .setMinCheckedPlatformVersion(24)
+            .setMaxCheckedPlatformVersion(35)
+            .build()
+            .verify()
+        assertTrue("Reset APK must verify V2/V3: ${verify1.errors}", verify1.isVerified)
+
+        // Sibling slot #2 is completely unaffected
+        val groupAfterReset1 = shizukuOrchestrator.listInstalledCloneGroups().single()
+        val clone1Info = groupAfterReset1.clones.single { it.slotNumber == 1 }
+        val clone2Info = groupAfterReset1.clones.single { it.slotNumber == 2 }
+        assertEquals(reset1.virtualDeviceProfile, clone1Info.virtualDeviceProfile)
+        assertEquals(oldProfile2, clone2Info.virtualDeviceProfile)
+
+        // 2. Non-Shizuku mode: resets slot #2 -> deferred first-frame self-wipe + new ANDROID_ID/OAID
+        val fallbackOrchestrator = CloneOrchestrator(
+            platformGateway = gateway,
+            storageDir = storageDir,
+            stubTemplateApkProvider = { stubFixture },
+            privilegedInstaller = FakePrivilegedApkInstaller(currentStatus = ShizukuStatus.NOT_RUNNING),
+        )
+        // Simulate slot #2 already booted with logged-in local files before reset
+        val slot2PrivateDir = tempFolder.newFolder("slot2_runtime_private")
+        val initialSlot2SeedJson = ZipFile(slot2.apkFile).use { zip ->
+            zip.getInputStream(zip.getEntry("assets/ic_clone_seed.json")).bufferedReader(Charsets.UTF_8).readText()
+        }
+        val sourceRuntimeInfo = com.infinitecloner.core.runtime.SourceAppRuntimeInfo(
+            packageName = "com.zjwh.android_wh_physicalfitness",
+            versionCode = 401L,
+            baseApkPath = sportApk.absolutePath,
+            launcherActivityName = "com.zjwh.SplashActivity",
+        )
+        com.infinitecloner.core.runtime.StubRuntime.bootstrap(
+            seedJson = initialSlot2SeedJson,
+            privateStorageDir = slot2PrivateDir,
+        ) { sourceRuntimeInfo }
+        val slot2LoginFile = File(slot2PrivateDir, "login_state.dat").apply { writeText("old-account-session") }
+
+        val reset2 = fallbackOrchestrator.resetCloneDevice(slot2.clonePackageName)
+        assertTrue(reset2.succeeded)
+        assertEquals(InstallMode.SYSTEM_INSTALLER, reset2.installMode)
+        assertEquals(DataClearMode.DEFERRED_SELF_WIPE, reset2.dataClearMode)
+        assertNotEquals(oldProfile2.androidId, reset2.virtualDeviceProfile!!.androidId)
+        assertNotEquals(oldProfile2.oaid, reset2.virtualDeviceProfile!!.oaid)
+
+        // Booting the reset APK via StubRuntime wipes old login data and serves new ANDROID_ID & OAID
+        val resetSlot2SeedJson = ZipFile(reset2.apkFile!!).use { zip ->
+            zip.getInputStream(zip.getEntry("assets/ic_clone_seed.json")).bufferedReader(Charsets.UTF_8).readText()
+        }
+        val nextBoot = com.infinitecloner.core.runtime.StubRuntime.bootstrap(
+            seedJson = resetSlot2SeedJson,
+            privateStorageDir = slot2PrivateDir,
+        ) { sourceRuntimeInfo } as com.infinitecloner.core.runtime.BootstrapDecision.LaunchSourceApp
+        assertTrue("Non-Shizuku reset must self-wipe on first launch", nextBoot.performedSelfWipe)
+        assertFalse("Old login file must be cleared after reset boot", slot2LoginFile.exists())
+        assertEquals(reset2.virtualDeviceProfile, nextBoot.virtualDeviceProfile)
+        assertEquals(
+            com.infinitecloner.core.runtime.DeviceIdentifierDecision.SpoofString(reset2.virtualDeviceProfile!!.androidId),
+            com.infinitecloner.core.runtime.StubRuntime.resolveSettingsCall("settings", "GET_secure", "android_id", nextBoot.virtualDeviceProfile),
+        )
+    }
+
+    @Test
+    fun uninstallsSingleOrWholeSourceGroupWithShizukuSilentAndSmoothSystemFallback() {
+        val ulearningApk = createDummyApk("uninst_ul.apk", entries = listOf("classes.dex", "lib/arm64-v8a/liba.so"))
+        val viaApk = createDummyApk("uninst_via.apk", entries = listOf("classes.dex"))
+        val stubFixture = loadStubTemplateFixture()
+
+        val gateway = FakeClonePlatformGateway(
+            apps = listOf(
+                InstalledSourceApp(
+                    packageName = "cn.ulearning.yxy",
+                    displayName = "优学院",
+                    versionName = "1.9.85",
+                    versionCode = 100L,
+                    baseApkPath = ulearningApk,
+                ),
+                InstalledSourceApp(
+                    packageName = "mark.via",
+                    displayName = "Via",
+                    versionName = "6.8.0",
+                    versionCode = 200L,
+                    baseApkPath = viaApk,
+                ),
+            ),
+            autoRegisterInstalledClones = true,
+        )
+        val shizuku = FakePrivilegedApkInstaller(
+            currentStatus = ShizukuStatus.READY,
+            onInstall = { apkFile, clonePkg ->
+                gateway.registerInstalledApk(apkFile, clonePkg)
+                InstallOutcome(succeeded = true, mode = InstallMode.SHIZUKU_SILENT)
+            },
+            onUninstall = { clonePkg ->
+                gateway.removeInstalledApp(clonePkg)
+                InstallOutcome(succeeded = true, mode = InstallMode.SHIZUKU_SILENT)
+            },
+        )
+        val storageDir = tempFolder.newFolder("uninstall_storage")
+        val shizukuOrchestrator = CloneOrchestrator(
+            platformGateway = gateway,
+            storageDir = storageDir,
+            stubTemplateApkProvider = { stubFixture },
+            privilegedInstaller = shizuku,
+        )
+
+        val ul1 = shizukuOrchestrator.createClone("cn.ulearning.yxy", slotNumber = 1)
+        val ul2 = shizukuOrchestrator.createClone("cn.ulearning.yxy", slotNumber = 2)
+        val ul3 = shizukuOrchestrator.createClone("cn.ulearning.yxy", slotNumber = 3)
+        val via1 = shizukuOrchestrator.createClone("mark.via", slotNumber = 1)
+        val via2 = shizukuOrchestrator.createClone("mark.via", slotNumber = 2)
+
+        // 1. Single uninstall via Shizuku silent mode removes only ul1 & cleans up cached APK
+        val singleResult = shizukuOrchestrator.uninstallClone(ul1.clonePackageName)
+        assertTrue(singleResult.succeeded)
+        assertEquals(InstallMode.SHIZUKU_SILENT, singleResult.installMode)
+        assertEquals(1, singleResult.slotNumber)
+        assertEquals(listOf(ul1.clonePackageName), shizuku.silentUninstallRequests)
+        assertTrue(gateway.uninstallRequests.isEmpty())
+        assertFalse("Cached APK for uninstalled clone should be cleaned up", ul1.apkFile.exists())
+
+        // 2. Group batch uninstall for 优学院 via Shizuku silently removes remaining ul2 & ul3 without touching Via clones
+        val progressEvents = mutableListOf<BatchLifecycleProgress>()
+        val ulGroupUninstall = shizukuOrchestrator.uninstallClonesForSource(
+            sourcePackageName = "cn.ulearning.yxy",
+            onProgress = { progressEvents += it },
+        )
+        assertEquals("cn.ulearning.yxy", ulGroupUninstall.sourcePackageName)
+        assertEquals(2, ulGroupUninstall.totalCount)
+        assertEquals(2, ulGroupUninstall.succeededCount)
+        assertEquals(0, ulGroupUninstall.failedCount)
+        assertEquals(InstallMode.SHIZUKU_SILENT, ulGroupUninstall.installModeUsed)
+        assertFalse(ulGroupUninstall.fellBackToSystemInstaller)
+        assertEquals(listOf(ul2.clonePackageName, ul3.clonePackageName), ulGroupUninstall.items.map { it.clonePackageName })
+        assertTrue(progressEvents.any { it.operation == BatchLifecycleOperation.UNINSTALL && it.stage == BatchLifecycleStage.COMPLETED_ITEM })
+        assertEquals(listOf("mark.via"), shizukuOrchestrator.listInstalledCloneGroups().map { it.sourcePackageName })
+
+        // 3. Mid-queue Shizuku drop during Via group batch uninstall smoothly falls back to system uninstaller
+        var uninstallCalls = 0
+        val flakyShizuku = FakePrivilegedApkInstaller(
+            currentStatus = ShizukuStatus.READY,
+            onUninstall = { clonePkg ->
+                uninstallCalls++
+                if (uninstallCalls == 1) {
+                    gateway.removeInstalledApp(clonePkg)
+                    InstallOutcome(succeeded = true, mode = InstallMode.SHIZUKU_SILENT)
+                } else {
+                    InstallOutcome(
+                        succeeded = false,
+                        mode = InstallMode.SHIZUKU_SILENT,
+                        message = "Shizuku binder disconnected",
+                        requiresFallback = true,
+                    )
+                }
+            },
+        )
+        val midDropOrchestrator = CloneOrchestrator(
+            platformGateway = gateway,
+            storageDir = storageDir,
+            stubTemplateApkProvider = { stubFixture },
+            privilegedInstaller = flakyShizuku,
+        )
+        val viaBatchUninstall = midDropOrchestrator.uninstallClonesForSource("mark.via")
+        assertEquals(2, viaBatchUninstall.totalCount)
+        assertEquals(2, viaBatchUninstall.succeededCount)
+        assertEquals(InstallMode.SHIZUKU_SILENT, viaBatchUninstall.items[0].installMode)
+        assertEquals(InstallMode.SYSTEM_INSTALLER, viaBatchUninstall.items[1].installMode)
+        assertEquals(InstallMode.SYSTEM_INSTALLER, viaBatchUninstall.installModeUsed)
+        assertTrue(viaBatchUninstall.fellBackToSystemInstaller)
+        assertEquals(listOf(via2.clonePackageName), gateway.uninstallRequests)
+        assertTrue(midDropOrchestrator.listInstalledCloneGroups().isEmpty())
+
+        // 4. Non-Shizuku orchestrator routes uninstall directly to system uninstaller
+        val via3 = shizukuOrchestrator.createClone("mark.via", slotNumber = 1)
+        val fallbackOrchestrator = CloneOrchestrator(
+            platformGateway = gateway,
+            storageDir = storageDir,
+            stubTemplateApkProvider = { stubFixture },
+            privilegedInstaller = FakePrivilegedApkInstaller(currentStatus = ShizukuStatus.NOT_INSTALLED),
+        )
+        val fallbackSingle = fallbackOrchestrator.uninstallClone(via3.clonePackageName)
+        assertTrue(fallbackSingle.succeeded)
+        assertEquals(InstallMode.SYSTEM_INSTALLER, fallbackSingle.installMode)
+        assertTrue(via3.clonePackageName in gateway.uninstallRequests)
+    }
+
     private fun loadStubTemplateFixture(): File {
         val stream = requireNotNull(
             javaClass.classLoader.getResourceAsStream("fixtures/stub-template-fixture.apk"),
@@ -947,18 +1452,43 @@ class CloneOrchestratorTest {
     }
 
     private class FakeClonePlatformGateway(
-        private val apps: List<InstalledSourceApp>,
+        apps: List<InstalledSourceApp>,
         private val icons: Map<String, ByteArray> = emptyMap(),
         private val allowSystemInstalls: Boolean = true,
+        private val autoRegisterInstalledClones: Boolean = false,
     ) : ClonePlatformGateway {
+        private val installedApps = apps.toMutableList()
         val installRequests = mutableListOf<Pair<File, String>>()
+        val uninstallRequests = mutableListOf<String>()
+        val launchedPackages = mutableListOf<String>()
+        val keepAliveSettingsPackages = mutableListOf<String>()
         var openSettingsCallCount: Int = 0
 
-        override fun listInstalledApps(): List<InstalledSourceApp> = apps
+        override fun listInstalledApps(): List<InstalledSourceApp> = installedApps.toList()
 
         override fun requestInstallApk(apkFile: File, clonePackageName: String): Boolean {
             installRequests += apkFile to clonePackageName
-            return allowSystemInstalls
+            if (!allowSystemInstalls) return false
+            if (autoRegisterInstalledClones) {
+                registerInstalledApk(apkFile, clonePackageName)
+            }
+            return true
+        }
+
+        override fun requestUninstallPackage(packageName: String): Boolean {
+            uninstallRequests += packageName
+            installedApps.removeAll { it.packageName == packageName }
+            return true
+        }
+
+        override fun launchPackage(packageName: String): Boolean {
+            launchedPackages += packageName
+            return installedApps.any { it.packageName == packageName }
+        }
+
+        override fun openKeepAliveSettings(packageName: String): Boolean {
+            keepAliveSettingsPackages += packageName
+            return installedApps.any { it.packageName == packageName }
         }
 
         override fun loadAppIconPng(packageName: String): ByteArray? = icons[packageName]
@@ -968,6 +1498,36 @@ class CloneOrchestratorTest {
         override fun openInstallPermissionSettings() {
             openSettingsCallCount++
         }
+
+        fun registerInstalledApk(apkFile: File, clonePackageName: String) {
+            val decoded = ZipFile(apkFile).use { zip ->
+                BinaryManifestInspector.inspect(zip.getInputStream(zip.getEntry("AndroidManifest.xml")).readBytes())
+            }
+            val fgsMask = decoded.services.fold(0) { acc, svc -> acc or svc.foregroundServiceType }
+            val persistedCopy = File(apkFile.parentFile, "${clonePackageName}.installed.apk")
+            apkFile.copyTo(persistedCopy, overwrite = true)
+            installedApps.removeAll { it.packageName == clonePackageName }
+            installedApps += InstalledSourceApp(
+                packageName = clonePackageName,
+                displayName = decoded.applicationLabel ?: clonePackageName,
+                versionName = "1.0.0",
+                versionCode = 1L,
+                baseApkPath = persistedCopy,
+                requestedPermissions = decoded.usesPermissions,
+                foregroundServiceTypes = fgsMask,
+                isSystemApp = false,
+            )
+        }
+
+        fun updateInstalledApp(packageName: String, transform: (InstalledSourceApp) -> InstalledSourceApp) {
+            val idx = installedApps.indexOfFirst { it.packageName == packageName }
+            require(idx >= 0) { "App not found in fake gateway: $packageName" }
+            installedApps[idx] = transform(installedApps[idx])
+        }
+
+        fun removeInstalledApp(packageName: String) {
+            installedApps.removeAll { it.packageName == packageName }
+        }
     }
 
     private class FakePrivilegedApkInstaller(
@@ -975,14 +1535,32 @@ class CloneOrchestratorTest {
         private val onInstall: (File, String) -> InstallOutcome = { _, _ ->
             InstallOutcome(succeeded = true, mode = InstallMode.SHIZUKU_SILENT)
         },
+        private val onUninstall: (String) -> InstallOutcome = { _ ->
+            InstallOutcome(succeeded = true, mode = InstallMode.SHIZUKU_SILENT)
+        },
+        private val onClearData: (String) -> InstallOutcome = { _ ->
+            InstallOutcome(succeeded = true, mode = InstallMode.SHIZUKU_SILENT)
+        },
     ) : PrivilegedApkInstaller {
         val silentInstallRequests = mutableListOf<Pair<File, String>>()
+        val silentUninstallRequests = mutableListOf<String>()
+        val clearedPackages = mutableListOf<String>()
 
         override fun status(): ShizukuStatus = currentStatus
 
         override fun installSilently(apkFile: File, clonePackageName: String): InstallOutcome {
             silentInstallRequests += apkFile to clonePackageName
             return onInstall(apkFile, clonePackageName)
+        }
+
+        override fun uninstallSilently(packageName: String): InstallOutcome {
+            silentUninstallRequests += packageName
+            return onUninstall(packageName)
+        }
+
+        override fun clearAppDataSilently(packageName: String): InstallOutcome {
+            clearedPackages += packageName
+            return onClearData(packageName)
         }
     }
 }

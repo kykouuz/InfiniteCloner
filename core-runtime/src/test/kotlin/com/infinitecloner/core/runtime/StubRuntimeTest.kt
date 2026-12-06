@@ -388,6 +388,154 @@ class StubRuntimeTest {
     }
 
     @Test
+    fun preservesLocalDataOnLosslessUpgradeAndSelfWipesOnlyOnceOnDeviceResetSeed() {
+        val slot1FilesDir = tempFolder.newFolder("reset_slot1_files")
+        val slot1PrefsDir = tempFolder.newFolder("reset_slot1_shared_prefs")
+        val slot1DbDir = tempFolder.newFolder("reset_slot1_databases")
+        val slot1ExtDir = tempFolder.newFolder("reset_slot1_external")
+        val slot2FilesDir = tempFolder.newFolder("reset_slot2_files")
+
+        val sourceInfoV1 = SourceAppRuntimeInfo(
+            packageName = "cn.ulearning.yxy",
+            versionCode = 100L,
+            baseApkPath = "/data/app/ulearning/base.apk",
+            launcherActivityName = "cn.ulearning.yxy.MainActivity",
+        )
+        val sourceInfoV2 = sourceInfoV1.copy(versionCode = 200L)
+
+        val profile1 = StubRuntime.generateVirtualDeviceProfile()
+        val profile2 = StubRuntime.generateVirtualDeviceProfile()
+
+        val initialSeed1 = CloneSeed(
+            seedVersion = 1,
+            targetPackageName = "cn.ulearning.yxy",
+            sourceDisplayName = "优学院",
+            clonePackageName = "com.infinitecloner.clone.cn_ulearning_yxy_12345678.s1",
+            cloneDisplayName = "优学院 #1",
+            slotNumber = 1,
+            sourceVersionCode = 100L,
+            createdAtEpochMs = 1733460000000L,
+            virtualDeviceProfile = profile1,
+        )
+        val initialSeed2 = initialSeed1.copy(
+            clonePackageName = "com.infinitecloner.clone.cn_ulearning_yxy_12345678.s2",
+            cloneDisplayName = "优学院 #2",
+            slotNumber = 2,
+            virtualDeviceProfile = profile2,
+        )
+
+        // Initial launch of slot #1 and sibling slot #2
+        val boot1 = StubRuntime.bootstrap(
+            seedJson = CloneSeedCodec.encode(initialSeed1),
+            privateStorageDir = slot1FilesDir,
+            sourceAppProbe = { sourceInfoV1 },
+            additionalDataDirsToWipe = listOf(slot1PrefsDir, slot1DbDir, slot1ExtDir),
+        ) as BootstrapDecision.LaunchSourceApp
+        assertFalse(boot1.performedSelfWipe)
+        assertEquals(profile1, boot1.virtualDeviceProfile)
+
+        StubRuntime.bootstrap(
+            seedJson = CloneSeedCodec.encode(initialSeed2),
+            privateStorageDir = slot2FilesDir,
+            sourceAppProbe = { sourceInfoV1 },
+        )
+
+        // Simulate logged-in user data in slot #1 and sibling slot #2
+        val slot1TokenFile = File(slot1FilesDir, "session/token.dat").apply {
+            parentFile.mkdirs()
+            writeText("slot1-auth-token")
+        }
+        val slot1PrefsFile = File(slot1PrefsDir, "login.xml").apply { writeText("<map>slot1</map>") }
+        val slot1DbFile = File(slot1DbDir, "user.db").apply { writeText("sqlite-slot1") }
+        val slot1ExtFile = File(slot1ExtDir, "files/cache.bin").apply {
+            parentFile.mkdirs()
+            writeText("ext-slot1")
+        }
+        val slot2TokenFile = File(slot2FilesDir, "session/token.dat").apply {
+            parentFile.mkdirs()
+            writeText("slot2-auth-token")
+        }
+
+        // 1. Lossless overlay upgrade / remark edit (seedVersion 2, wipeDataOnApply = false):
+        //    preserves ALL local login files AND keeps VirtualDeviceProfile unchanged
+        val upgradedSeed1 = initialSeed1.copy(
+            seedVersion = 2,
+            cloneDisplayName = "张三主号",
+            customRemark = "张三主号",
+            sourceVersionCode = 200L,
+            wipeDataOnApply = false,
+        )
+        val upgradeBoot = StubRuntime.bootstrap(
+            seedJson = CloneSeedCodec.encode(upgradedSeed1),
+            privateStorageDir = slot1FilesDir,
+            sourceAppProbe = { sourceInfoV2 },
+            additionalDataDirsToWipe = listOf(slot1PrefsDir, slot1DbDir, slot1ExtDir),
+        ) as BootstrapDecision.LaunchSourceApp
+
+        assertFalse("Lossless upgrade must NOT wipe local data", upgradeBoot.performedSelfWipe)
+        assertEquals("张三主号", upgradeBoot.seed.cloneDisplayName)
+        assertEquals("张三主号", upgradeBoot.seed.customRemark)
+        assertEquals(200L, upgradeBoot.seed.sourceVersionCode)
+        assertEquals(profile1, upgradeBoot.virtualDeviceProfile)
+        assertTrue("Slot #1 token must survive lossless upgrade", slot1TokenFile.isFile)
+        assertTrue("Slot #1 shared_prefs must survive lossless upgrade", slot1PrefsFile.isFile)
+        assertTrue("Slot #1 databases must survive lossless upgrade", slot1DbFile.isFile)
+        assertTrue("Slot #1 external files must survive lossless upgrade", slot1ExtFile.isFile)
+
+        // 2. Non-Shizuku device reset (seedVersion 3, wipeDataOnApply = true, fresh VirtualDeviceProfile):
+        //    wipes ALL slot #1 local data dirs & rotates ANDROID_ID / OAID while sibling slot #2 stays intact
+        val resetProfile = StubRuntime.generateVirtualDeviceProfile()
+        val resetSeedJson = CloneSeedCodec.encode(
+            upgradedSeed1.copy(
+                seedVersion = 3,
+                virtualDeviceProfile = resetProfile,
+                wipeDataOnApply = true,
+            ),
+        )
+        val resetBoot = StubRuntime.bootstrap(
+            seedJson = resetSeedJson,
+            privateStorageDir = slot1FilesDir,
+            sourceAppProbe = { sourceInfoV2 },
+            additionalDataDirsToWipe = listOf(slot1PrefsDir, slot1DbDir, slot1ExtDir),
+        ) as BootstrapDecision.LaunchSourceApp
+
+        assertTrue("Device reset seed must execute first-frame self-wipe", resetBoot.performedSelfWipe)
+        assertEquals(resetProfile, resetBoot.virtualDeviceProfile)
+        assertFalse(profile1.androidId == resetBoot.virtualDeviceProfile.androidId)
+        assertFalse(profile1.oaid == resetBoot.virtualDeviceProfile.oaid)
+        assertFalse("Slot #1 token must be wiped on reset", slot1TokenFile.exists())
+        assertFalse("Slot #1 shared_prefs must be wiped on reset", slot1PrefsFile.exists())
+        assertFalse("Slot #1 databases must be wiped on reset", slot1DbFile.exists())
+        assertFalse("Slot #1 external files must be wiped on reset", slot1ExtFile.exists())
+
+        // Sibling slot #2 is completely unaffected
+        assertTrue("Sibling slot #2 login data must remain intact", slot2TokenFile.isFile)
+        val slot2BootAfter = StubRuntime.bootstrap(
+            seedJson = CloneSeedCodec.encode(initialSeed2),
+            privateStorageDir = slot2FilesDir,
+            sourceAppProbe = { sourceInfoV2 },
+        ) as BootstrapDecision.LaunchSourceApp
+        assertEquals(profile2, slot2BootAfter.virtualDeviceProfile)
+
+        // 3. Subsequent cold start of slot #1 with the SAME reset APK asset (seedVersion 3, wipeDataOnApply = true)
+        //    must NOT wipe newly logged-in data again
+        val postResetLoginFile = File(slot1FilesDir, "session/new_user.dat").apply {
+            parentFile.mkdirs()
+            writeText("new-user-session")
+        }
+        val postResetBoot = StubRuntime.bootstrap(
+            seedJson = resetSeedJson,
+            privateStorageDir = slot1FilesDir,
+            sourceAppProbe = { sourceInfoV2 },
+            additionalDataDirsToWipe = listOf(slot1PrefsDir, slot1DbDir, slot1ExtDir),
+        ) as BootstrapDecision.LaunchSourceApp
+
+        assertFalse("Subsequent boot after reset must NOT wipe again", postResetBoot.performedSelfWipe)
+        assertTrue("New login session after reset must persist", postResetLoginFile.isFile)
+        assertEquals(resetProfile, postResetBoot.virtualDeviceProfile)
+    }
+
+    @Test
     fun interceptsAndroidIdVivoIdProviderAndHardwareSerialWhilePassingThroughSettingsGpsAndSensors() {
         val profile = VirtualDeviceProfile(
             androidId = "1a2b3c4d5e6f7081",

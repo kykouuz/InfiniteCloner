@@ -34,7 +34,7 @@ class ShizukuApkInstaller(
             .daemon(false)
             .processNameSuffix("shizuku_installer")
             .debuggable(false)
-            .version(1)
+            .version(2)
 
     override fun status(): ShizukuStatus {
         val binderAlive = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
@@ -96,6 +96,68 @@ class ShizukuApkInstaller(
                 )
             } else {
                 val detail = response?.removePrefix("ERR:") ?: "静默安装失败"
+                InstallOutcome(
+                    succeeded = false,
+                    mode = InstallMode.SHIZUKU_SILENT,
+                    message = detail,
+                    requiresFallback = false,
+                )
+            }
+        } catch (err: Exception) {
+            unbindCurrent()
+            InstallOutcome(
+                succeeded = false,
+                mode = InstallMode.SHIZUKU_SILENT,
+                message = "Shizuku 通道中断：${err.message ?: err.javaClass.simpleName}",
+                requiresFallback = true,
+            )
+        }
+    }
+
+    override fun uninstallSilently(packageName: String): InstallOutcome {
+        return runPrivilegedPackageOp(
+            actionLabel = "静默卸载",
+            invoke = { service -> service.uninstallPackage(packageName) },
+        )
+    }
+
+    override fun clearAppDataSilently(packageName: String): InstallOutcome {
+        return runPrivilegedPackageOp(
+            actionLabel = "静默清空数据",
+            invoke = { service -> service.clearPackageData(packageName) },
+        )
+    }
+
+    private fun runPrivilegedPackageOp(
+        actionLabel: String,
+        invoke: (IShizukuInstallService) -> String?,
+    ): InstallOutcome {
+        if (status() != ShizukuStatus.READY) {
+            return InstallOutcome(
+                succeeded = false,
+                mode = InstallMode.SHIZUKU_SILENT,
+                message = "Shizuku 未激活或未授权",
+                requiresFallback = true,
+            )
+        }
+
+        val service = getOrBindService()
+            ?: return InstallOutcome(
+                succeeded = false,
+                mode = InstallMode.SHIZUKU_SILENT,
+                message = "Shizuku ${actionLabel}服务连接失败",
+                requiresFallback = true,
+            )
+
+        return try {
+            val response = invoke(service)
+            if (response == "OK") {
+                InstallOutcome(
+                    succeeded = true,
+                    mode = InstallMode.SHIZUKU_SILENT,
+                )
+            } else {
+                val detail = response?.removePrefix("ERR:") ?: "${actionLabel}失败"
                 InstallOutcome(
                     succeeded = false,
                     mode = InstallMode.SHIZUKU_SILENT,

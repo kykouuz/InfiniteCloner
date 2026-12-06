@@ -36,6 +36,7 @@ object CloneSeedCodec {
             createdAtEpochMs = fields["createdAtEpochMs"]?.toLongOrNull() ?: 0L,
             virtualDeviceProfile = profile,
             customRemark = fields["customRemark"]?.takeIf { it.isNotBlank() },
+            wipeDataOnApply = fields["wipeDataOnApply"]?.equals("true", ignoreCase = true) == true,
         )
     }
 
@@ -58,6 +59,9 @@ object CloneSeedCodec {
         }
         seed.customRemark?.trim()?.takeIf { it.isNotEmpty() }?.let { remark ->
             append(",\"customRemark\":\"").append(escape(remark)).append('"')
+        }
+        if (seed.wipeDataOnApply) {
+            append(",\"wipeDataOnApply\":true")
         }
         append('}')
     }

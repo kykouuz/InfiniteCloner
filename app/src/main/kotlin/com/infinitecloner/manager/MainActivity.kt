@@ -21,9 +21,15 @@ import androidx.recyclerview.widget.RecyclerView
 import com.infinitecloner.core.clone.BatchCloneProgress
 import com.infinitecloner.core.clone.BatchCloneRequest
 import com.infinitecloner.core.clone.BatchCloneStage
+import com.infinitecloner.core.clone.BatchLifecycleOperation
+import com.infinitecloner.core.clone.BatchLifecycleProgress
+import com.infinitecloner.core.clone.BatchLifecycleStage
 import com.infinitecloner.core.clone.CloneOrchestrator
+import com.infinitecloner.core.clone.DataClearMode
 import com.infinitecloner.core.clone.IncompatibleSourceAppException
 import com.infinitecloner.core.clone.InstallMode
+import com.infinitecloner.core.clone.InstalledCloneGroup
+import com.infinitecloner.core.clone.InstalledCloneInfo
 import com.infinitecloner.core.clone.ShizukuStatus
 import com.infinitecloner.core.clone.SourceAppCatalogItem
 import com.infinitecloner.manager.shizuku.ShizukuApkInstaller
@@ -35,24 +41,41 @@ import java.io.File
 
 class MainActivity : AppCompatActivity() {
 
+    private enum class HomeTab {
+        INSTALLED_CLONES,
+        CREATE_CLONES,
+    }
+
     private lateinit var shizukuInstaller: ShizukuApkInstaller
     private lateinit var orchestrator: CloneOrchestrator
 
     private lateinit var tvHeaderSummary: TextView
     private lateinit var tvShizukuStatus: TextView
     private lateinit var btnAuthorizeShizuku: Button
+    private lateinit var btnTabClones: Button
+    private lateinit var btnTabSources: Button
     private lateinit var layoutBatchProgress: LinearLayout
     private lateinit var tvBatchProgressTitle: TextView
     private lateinit var pbBatchProgress: ProgressBar
     private lateinit var tvBatchProgressDetail: TextView
     private lateinit var tvStatusBar: TextView
     private lateinit var etSearch: EditText
-    private lateinit var adapter: SourceAppAdapter
+    private lateinit var layoutEmptyClones: LinearLayout
+    private lateinit var rvCloneGroups: RecyclerView
+    private lateinit var rvSourceApps: RecyclerView
 
+    private lateinit var sourceAdapter: SourceAppAdapter
+    private lateinit var cloneGroupAdapter: InstalledCloneGroupAdapter
+
+    private var activeTab: HomeTab = HomeTab.INSTALLED_CLONES
     private var allSourceApps: List<SourceAppCatalogItem> = emptyList()
-    private var defaultStatusSummary: String = ""
-    private var busyPackageName: String? = null
+    private var allCloneGroups: List<InstalledCloneGroup> = emptyList()
+    private var defaultSourceStatusSummary: String = ""
+    private var defaultClonesStatusSummary: String = ""
+    private var busyOperationLabel: String? = null
+    private var busySourcePackageName: String? = null
     private var isOpeningDialog: Boolean = false
+    private var hasCompletedInitialLoad: Boolean = false
 
     private val binderReceivedListener = Shizuku.OnBinderReceivedListener {
         runOnUiThread { if (!isDestroyed) updateShizukuStatusUi() }
@@ -69,9 +92,9 @@ class MainActivity : AppCompatActivity() {
                     if (isDestroyed) return@runOnUiThread
                     updateShizukuStatusUi()
                     val msg = if (grantResult == PackageManager.PERMISSION_GRANTED) {
-                        "Shizuku 授权成功，批量创建分身将自动静默完成安装"
+                        "Shizuku 授权成功，批量安装、覆写升级、换机重置与卸载将自动静默完成"
                     } else {
-                        "未授予 Shizuku 权限，批量创建时将自动回退系统安装器"
+                        "未授予 Shizuku 权限，将自动平滑回退系统标准安装/卸载确认"
                     }
                     Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
                 }
@@ -93,30 +116,53 @@ class MainActivity : AppCompatActivity() {
         tvHeaderSummary = findViewById(R.id.tvHeaderSummary)
         tvShizukuStatus = findViewById(R.id.tvShizukuStatus)
         btnAuthorizeShizuku = findViewById(R.id.btnAuthorizeShizuku)
+        btnTabClones = findViewById(R.id.btnTabClones)
+        btnTabSources = findViewById(R.id.btnTabSources)
         layoutBatchProgress = findViewById(R.id.layoutBatchProgress)
         tvBatchProgressTitle = findViewById(R.id.tvBatchProgressTitle)
         pbBatchProgress = findViewById(R.id.pbBatchProgress)
         tvBatchProgressDetail = findViewById(R.id.tvBatchProgressDetail)
         tvStatusBar = findViewById(R.id.tvStatusBar)
         etSearch = findViewById(R.id.etSearch)
-        val recyclerView = findViewById<RecyclerView>(R.id.rvSourceApps)
+        layoutEmptyClones = findViewById(R.id.layoutEmptyClones)
+        rvCloneGroups = findViewById(R.id.rvCloneGroups)
+        rvSourceApps = findViewById(R.id.rvSourceApps)
 
         btnAuthorizeShizuku.setOnClickListener {
             shizukuInstaller.requestPermission(SHIZUKU_PERMISSION_REQUEST_CODE)
         }
+        btnTabClones.setOnClickListener { switchTab(HomeTab.INSTALLED_CLONES) }
+        btnTabSources.setOnClickListener { switchTab(HomeTab.CREATE_CLONES) }
+        findViewById<Button>(R.id.btnGoCreateFirstClone).setOnClickListener {
+            switchTab(HomeTab.CREATE_CLONES)
+        }
 
-        adapter = SourceAppAdapter(
+        cloneGroupAdapter = InstalledCloneGroupAdapter(
+            packageManager = packageManager,
+            onAddCloneClick = ::onAddCloneForGroup,
+            onUpgradeGroupClick = ::onUpgradeGroupClick,
+            onUninstallGroupClick = ::onUninstallGroupClick,
+            onLaunchCloneClick = ::onLaunchCloneClick,
+            onKeepAliveClick = ::onKeepAliveClick,
+            onEditRemarkClick = ::onEditRemarkClick,
+            onResetDeviceClick = ::onResetDeviceClick,
+            onUninstallSingleClick = ::onUninstallSingleClick,
+        )
+        rvCloneGroups.layoutManager = LinearLayoutManager(this)
+        rvCloneGroups.adapter = cloneGroupAdapter
+
+        sourceAdapter = SourceAppAdapter(
             packageManager = packageManager,
             onCreateClick = ::openBatchCreateDialog,
         )
-        recyclerView.layoutManager = LinearLayoutManager(this)
-        recyclerView.adapter = adapter
+        rvSourceApps.layoutManager = LinearLayoutManager(this)
+        rvSourceApps.adapter = sourceAdapter
 
         etSearch.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
             override fun afterTextChanged(s: Editable?) {
-                applyFilter(s?.toString().orEmpty())
+                applyCurrentTabFilter()
             }
         })
 
@@ -127,13 +173,17 @@ class MainActivity : AppCompatActivity() {
         }
 
         updateShizukuStatusUi()
-        loadCatalogAndKeyFingerprint()
+        renderTabChrome()
+        loadAllState()
     }
 
     override fun onResume() {
         super.onResume()
         SystemInstallResultReceiver.setForegroundActivity(this)
         updateShizukuStatusUi()
+        if (hasCompletedInitialLoad && busyOperationLabel == null) {
+            loadAllState(silentStatus = true)
+        }
     }
 
     override fun onPause() {
@@ -152,79 +202,455 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
     }
 
+    private fun switchTab(target: HomeTab) {
+        if (activeTab == target) return
+        activeTab = target
+        renderTabChrome()
+        applyCurrentTabFilter()
+    }
+
+    private fun renderTabChrome() {
+        val totalClones = allCloneGroups.sumOf { it.clones.size }
+        btnTabClones.text = if (totalClones > 0) "已装分身 ($totalClones)" else getString(R.string.tab_installed_clones)
+        btnTabSources.text = getString(R.string.tab_create_clones)
+
+        if (activeTab == HomeTab.INSTALLED_CLONES) {
+            btnTabClones.setBackgroundColor(0xFF1D4ED8.toInt())
+            btnTabClones.setTextColor(0xFFFFFFFF.toInt())
+            btnTabSources.setBackgroundColor(0xFFFFFFFF.toInt())
+            btnTabSources.setTextColor(0xFF374151.toInt())
+            etSearch.setHint(R.string.search_clones_hint)
+        } else {
+            btnTabSources.setBackgroundColor(0xFF1D4ED8.toInt())
+            btnTabSources.setTextColor(0xFFFFFFFF.toInt())
+            btnTabClones.setBackgroundColor(0xFFFFFFFF.toInt())
+            btnTabClones.setTextColor(0xFF374151.toInt())
+            etSearch.setHint(R.string.search_hint)
+        }
+    }
+
     private fun updateShizukuStatusUi() {
         when (orchestrator.currentShizukuStatus()) {
             ShizukuStatus.READY -> {
-                tvShizukuStatus.text = "Shizuku 已激活并授权 · 批量创建分身将自动静默队列安装（全程零弹窗）"
+                tvShizukuStatus.text = "Shizuku 已激活并授权 · 批量安装/覆写升级/换机重置/卸载全程静默"
                 tvShizukuStatus.setTextColor(0xFF065F46.toInt())
                 btnAuthorizeShizuku.visibility = View.GONE
             }
 
             ShizukuStatus.PERMISSION_REQUIRED -> {
-                tvShizukuStatus.text = "Shizuku 已运行但尚未授权 · 授权可免弹窗连开，未授权将自动回退系统安装器"
+                tvShizukuStatus.text = "Shizuku 已运行但未授权 · 授权可免弹窗操作，未授权将自动回退系统弹窗"
                 tvShizukuStatus.setTextColor(0xFF92400E.toInt())
                 btnAuthorizeShizuku.visibility = View.VISIBLE
             }
 
             ShizukuStatus.NOT_RUNNING -> {
-                tvShizukuStatus.text = "Shizuku 未启动 · 批量创建将自动平滑回退系统标准安装器"
+                tvShizukuStatus.text = "Shizuku 未启动 · 安装/升级/卸载将自动平滑回退系统确认，换机重置首帧自清空"
                 tvShizukuStatus.setTextColor(0xFF374151.toInt())
                 btnAuthorizeShizuku.visibility = View.GONE
             }
 
             ShizukuStatus.NOT_INSTALLED -> {
-                tvShizukuStatus.text = "未安装 Shizuku · 批量创建将自动平滑回退系统标准安装器"
+                tvShizukuStatus.text = "未安装 Shizuku · 安装/升级/卸载将自动平滑回退系统确认，换机重置首帧自清空"
                 tvShizukuStatus.setTextColor(0xFF374151.toInt())
                 btnAuthorizeShizuku.visibility = View.GONE
             }
         }
     }
 
-    private fun loadCatalogAndKeyFingerprint() {
-        tvStatusBar.text = "正在扫描已安装的第三方源应用并初始化本机独享签名密钥…"
+    private fun loadAllState(silentStatus: Boolean = false) {
+        if (!silentStatus && busyOperationLabel == null) {
+            tvStatusBar.text = "正在扫描已装分身实例与第三方源应用…"
+        }
         lifecycleScope.launch {
-            val (fingerprint, catalog) = withContext(Dispatchers.IO) {
+            val snapshot = withContext(Dispatchers.IO) {
                 val sha = orchestrator.signingCertificateSha256()
+                val groups = orchestrator.listInstalledCloneGroups()
                 val apps = orchestrator.listSourceApps()
-                sha to apps
+                Triple(sha, groups, apps)
             }
             if (isFinishing || isDestroyed) return@launch
+            hasCompletedInitialLoad = true
+            val (fingerprint, groups, catalog) = snapshot
+            allCloneGroups = groups
             allSourceApps = catalog
+
+            val totalClones = groups.sumOf { it.clones.size }
+            val pendingUpgradeGroups = groups.count { it.needsOverlayUpgrade }
             val incompatibleCount = catalog.count { !it.canCreateClone }
-            val totalClones = catalog.sumOf { it.installedCloneCount }
+
             tvHeaderSummary.text =
-                "本机独享签名: ${fingerprint.take(12)}… · ${catalog.size} 个源应用 · 已装 $totalClones 个分身"
-            defaultStatusSummary = if (incompatibleCount > 0) {
+                "本机独享签名: ${fingerprint.take(12)}… · ${groups.size} 组已装分身（共 $totalClones 个）· ${catalog.size} 个源应用"
+
+            defaultClonesStatusSummary = when {
+                totalClones == 0 -> "当前暂无已安装分身，点击下方按钮或切换「新建分身」开始创建"
+                pendingUpgradeGroups > 0 ->
+                    "共 $totalClones 个分身（${groups.size} 个源应用分组）· 有 $pendingUpgradeGroups 组待无损覆盖升级"
+                else -> "共 $totalClones 个已装分身（${groups.size} 个源应用分组），全部版本已同步"
+            }
+            defaultSourceStatusSummary = if (incompatibleCount > 0) {
                 "已检测到 $incompatibleCount 个仅含 32 位原生库的老旧应用（已自动禁用创建）"
             } else {
                 "全部 ${catalog.size} 个第三方源应用均兼容纯 64 位架构"
             }
-            applyFilter(etSearch.text?.toString().orEmpty())
+
+            renderTabChrome()
+            applyCurrentTabFilter()
         }
     }
 
-    private fun applyFilter(query: String) {
-        val trimmed = query.trim().lowercase()
-        val filtered = if (trimmed.isEmpty()) {
-            allSourceApps
+    private fun applyCurrentTabFilter() {
+        val rawQuery = etSearch.text?.toString().orEmpty()
+        val trimmed = rawQuery.trim().lowercase()
+        val isBusy = busyOperationLabel != null
+
+        if (activeTab == HomeTab.INSTALLED_CLONES) {
+            rvSourceApps.visibility = View.GONE
+            val filteredGroups = if (trimmed.isEmpty()) {
+                allCloneGroups
+            } else {
+                allCloneGroups.filter { group ->
+                    group.sourceDisplayName.lowercase().contains(trimmed) ||
+                        group.sourcePackageName.lowercase().contains(trimmed) ||
+                        group.clones.any { clone ->
+                            clone.displayName.lowercase().contains(trimmed) ||
+                                (clone.remark?.lowercase()?.contains(trimmed) == true) ||
+                                clone.clonePackageName.lowercase().contains(trimmed)
+                        }
+                }
+            }
+            cloneGroupAdapter.submit(filteredGroups, isBusy = isBusy)
+
+            if (allCloneGroups.isEmpty() && trimmed.isEmpty()) {
+                layoutEmptyClones.visibility = View.VISIBLE
+                rvCloneGroups.visibility = View.GONE
+            } else {
+                layoutEmptyClones.visibility = View.GONE
+                rvCloneGroups.visibility = View.VISIBLE
+            }
+
+            if (!isBusy) {
+                tvStatusBar.text = when {
+                    trimmed.isEmpty() -> defaultClonesStatusSummary
+                    filteredGroups.isEmpty() -> "未找到匹配「${rawQuery.trim()}」的已安装分身实例"
+                    else -> "共筛选出 ${filteredGroups.size} 组（${filteredGroups.sumOf { it.clones.size }} 个分身）"
+                }
+            }
         } else {
-            allSourceApps.filter {
-                it.displayName.lowercase().contains(trimmed) ||
-                    it.packageName.lowercase().contains(trimmed)
+            layoutEmptyClones.visibility = View.GONE
+            rvCloneGroups.visibility = View.GONE
+            rvSourceApps.visibility = View.VISIBLE
+
+            val filteredSources = if (trimmed.isEmpty()) {
+                allSourceApps
+            } else {
+                allSourceApps.filter {
+                    it.displayName.lowercase().contains(trimmed) ||
+                        it.packageName.lowercase().contains(trimmed)
+                }
+            }
+            sourceAdapter.submit(filteredSources, busySourcePackageName, globalBusy = isBusy)
+
+            if (!isBusy) {
+                tvStatusBar.text = when {
+                    trimmed.isEmpty() -> defaultSourceStatusSummary
+                    filteredSources.isEmpty() -> "未找到匹配「${rawQuery.trim()}」的已安装第三方源应用"
+                    else -> "共筛选出 ${filteredSources.size} 个匹配「${rawQuery.trim()}」的源应用"
+                }
             }
         }
-        adapter.submit(filtered, busyPackageName)
-        if (busyPackageName == null) {
-            tvStatusBar.text = when {
-                trimmed.isEmpty() -> defaultStatusSummary
-                filtered.isEmpty() -> "未找到匹配「${query.trim()}」的已安装第三方源应用"
-                else -> "共筛选出 ${filtered.size} 个匹配「${query.trim()}」的源应用"
+    }
+
+    private fun onAddCloneForGroup(group: InstalledCloneGroup) {
+        val catalogItem = allSourceApps.firstOrNull { it.packageName == group.sourcePackageName }
+        if (catalogItem == null) {
+            Toast.makeText(this, "正版源应用未安装，无法为该分组新增分身", Toast.LENGTH_SHORT).show()
+            return
+        }
+        openBatchCreateDialog(catalogItem)
+    }
+
+    private fun onLaunchCloneClick(clone: InstalledCloneInfo) {
+        val launched = runCatching { orchestrator.launchClone(clone.clonePackageName) }.getOrDefault(false)
+        if (!launched) {
+            Toast.makeText(this, "无法启动「${clone.displayName}」，请确认该分身已正确安装", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun onKeepAliveClick(clone: InstalledCloneInfo) {
+        val opened = runCatching { orchestrator.openCloneKeepAliveSettings(clone.clonePackageName) }.getOrDefault(false)
+        if (opened) {
+            val tip = if (OriginOsSettingsNavigator.isVivoOriginOsDevice()) {
+                "已打开「${clone.displayName}」设置：请在「耗电」开启「允许后台高耗电」，在「权限」按需开启自启动"
+            } else {
+                "已打开「${clone.displayName}」系统应用详情与电池/权限设置"
+            }
+            Toast.makeText(this, tip, Toast.LENGTH_LONG).show()
+        } else {
+            Toast.makeText(this, "未能拉起系统设置，请手动在系统设置中查找「${clone.displayName}」", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun onEditRemarkClick(clone: InstalledCloneInfo) {
+        if (busyOperationLabel != null || isOpeningDialog) return
+        CloneLifecycleDialogHelper.showEditRemarkDialog(
+            activity = this,
+            clone = clone,
+            installMode = orchestrator.currentInstallMode(),
+            onConfirm = { newRemark -> startUpdateRemark(clone, newRemark) },
+        )
+    }
+
+    private fun onResetDeviceClick(clone: InstalledCloneInfo) {
+        if (busyOperationLabel != null || isOpeningDialog) return
+        CloneLifecycleDialogHelper.showResetDeviceConfirmDialog(
+            activity = this,
+            clone = clone,
+            installMode = orchestrator.currentInstallMode(),
+            onConfirm = { startDeviceReset(clone) },
+        )
+    }
+
+    private fun onUpgradeGroupClick(group: InstalledCloneGroup) {
+        if (busyOperationLabel != null || isOpeningDialog) return
+        CloneLifecycleDialogHelper.showOverlayUpgradeConfirmDialog(
+            activity = this,
+            group = group,
+            installMode = orchestrator.currentInstallMode(),
+            onConfirm = { startGroupOverlayUpgrade(group) },
+        )
+    }
+
+    private fun onUninstallSingleClick(clone: InstalledCloneInfo) {
+        if (busyOperationLabel != null || isOpeningDialog) return
+        CloneLifecycleDialogHelper.showUninstallSingleConfirmDialog(
+            activity = this,
+            clone = clone,
+            installMode = orchestrator.currentInstallMode(),
+            onConfirm = { startSingleUninstall(clone) },
+        )
+    }
+
+    private fun onUninstallGroupClick(group: InstalledCloneGroup) {
+        if (busyOperationLabel != null || isOpeningDialog) return
+        CloneLifecycleDialogHelper.showUninstallGroupConfirmDialog(
+            activity = this,
+            group = group,
+            installMode = orchestrator.currentInstallMode(),
+            onConfirm = { startGroupUninstall(group) },
+        )
+    }
+
+    private fun startUpdateRemark(clone: InstalledCloneInfo, newRemark: String?) {
+        if (busyOperationLabel != null) return
+        setBusyState(
+            label = "修改备注",
+            title = "正在无损覆盖修改「${clone.displayName}」备注…",
+            detail = "保留全部本地登录数据与虚拟设备档案，重新打包签名并覆盖安装…",
+            indeterminate = true,
+        )
+
+        lifecycleScope.launch {
+            val outcome = withContext(Dispatchers.IO) {
+                runCatching { orchestrator.updateCloneRemark(clone.clonePackageName, newRemark) }
+            }
+            if (isFinishing || isDestroyed) return@launch
+            clearBusyState()
+
+            outcome.onSuccess { res ->
+                val summary = if (res.succeeded) {
+                    "已无损更新备注为「${res.displayName}」（本地数据与虚拟设备档案保持不变）"
+                } else {
+                    "备注覆盖未完成：${res.errorMessage ?: "请检查安装权限"}"
+                }
+                tvStatusBar.text = summary
+                Toast.makeText(this@MainActivity, summary, Toast.LENGTH_LONG).show()
+                loadAllState(silentStatus = true)
+            }.onFailure { err ->
+                val msg = "修改备注失败：${err.message ?: err.javaClass.simpleName}"
+                tvStatusBar.text = msg
+                Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+                applyCurrentTabFilter()
+            }
+        }
+    }
+
+    private fun startDeviceReset(clone: InstalledCloneInfo) {
+        if (busyOperationLabel != null) return
+        setBusyState(
+            label = "换机重置",
+            title = "正在对「${clone.displayName}」执行一键换机重置…",
+            detail = "正在轮换全新 ANDROID_ID / OAID 虚拟设备档案并清空本地登录数据…",
+            indeterminate = true,
+        )
+
+        lifecycleScope.launch {
+            val outcome = withContext(Dispatchers.IO) {
+                runCatching { orchestrator.resetCloneDevice(clone.clonePackageName) }
+            }
+            if (isFinishing || isDestroyed) return@launch
+            clearBusyState()
+
+            outcome.onSuccess { res ->
+                val summary = if (res.succeeded) {
+                    val digest = CloneOrchestrator.formatVirtualDeviceProfileDigest(res.virtualDeviceProfile)
+                    val clearText = when (res.dataClearMode) {
+                        DataClearMode.SHIZUKU_PM_CLEAR -> "已通过 Shizuku 立即清空本地数据"
+                        DataClearMode.DEFERRED_SELF_WIPE -> "下次启动首帧将自动自清空旧数据"
+                        DataClearMode.NONE -> ""
+                    }
+                    "「${res.displayName}」换机重置完成（$clearText · 新档案 $digest）"
+                } else {
+                    "换机重置未完成：${res.errorMessage ?: "请检查安装权限"}"
+                }
+                tvStatusBar.text = summary
+                Toast.makeText(this@MainActivity, summary, Toast.LENGTH_LONG).show()
+                loadAllState(silentStatus = true)
+            }.onFailure { err ->
+                val msg = "换机重置失败：${err.message ?: err.javaClass.simpleName}"
+                tvStatusBar.text = msg
+                Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+                applyCurrentTabFilter()
+            }
+        }
+    }
+
+    private fun startGroupOverlayUpgrade(group: InstalledCloneGroup) {
+        if (busyOperationLabel != null) return
+        setBusyState(
+            label = "无损覆盖升级",
+            title = "正在为「${group.sourceDisplayName}」无损覆盖升级 ${group.clones.size} 个分身…",
+            detail = "正在准备同步新版权限与核心声明（完整保留登录态与虚拟设备档案）…",
+            indeterminate = false,
+            maxProgress = group.clones.size * 100,
+        )
+
+        lifecycleScope.launch {
+            val outcome = withContext(Dispatchers.IO) {
+                runCatching {
+                    orchestrator.upgradeClonesForSource(
+                        sourcePackageName = group.sourcePackageName,
+                        onProgress = { progress ->
+                            runOnUiThread {
+                                if (!isFinishing && !isDestroyed) {
+                                    renderLifecycleProgress(group.sourceDisplayName, progress)
+                                }
+                            }
+                        },
+                    )
+                }
+            }
+            if (isFinishing || isDestroyed) return@launch
+            clearBusyState()
+
+            outcome.onSuccess { batch ->
+                val modeDesc = formatBatchMode(batch.installModeUsed, batch.fellBackToSystemInstaller)
+                val summary = if (batch.failedCount == 0) {
+                    "已完成「${group.sourceDisplayName}」全部 ${batch.succeededCount} 个分身无损覆盖升级（$modeDesc，登录态与虚拟设备档案完好保留）"
+                } else {
+                    val firstError = batch.items.firstOrNull { !it.succeeded }?.errorMessage.orEmpty()
+                    val detail = if (firstError.isNotBlank()) "：$firstError" else ""
+                    "「${group.sourceDisplayName}」覆盖升级完成：成功 ${batch.succeededCount} 个，未完成 ${batch.failedCount} 个（$modeDesc）$detail"
+                }
+                tvStatusBar.text = summary
+                Toast.makeText(this@MainActivity, summary, Toast.LENGTH_LONG).show()
+                loadAllState(silentStatus = true)
+            }.onFailure { err ->
+                val msg = "无损覆盖升级失败：${err.message ?: err.javaClass.simpleName}"
+                tvStatusBar.text = msg
+                Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+                applyCurrentTabFilter()
+            }
+        }
+    }
+
+    private fun startSingleUninstall(clone: InstalledCloneInfo) {
+        if (busyOperationLabel != null) return
+        setBusyState(
+            label = "卸载分身",
+            title = "正在卸载「${clone.displayName}」（槽位 #${clone.slotNumber}）…",
+            detail = if (orchestrator.currentInstallMode() == InstallMode.SHIZUKU_SILENT) {
+                "正在通过 Shizuku 静默卸载…"
+            } else {
+                "请在弹出的系统窗口中确认卸载…"
+            },
+            indeterminate = true,
+        )
+
+        lifecycleScope.launch {
+            val outcome = withContext(Dispatchers.IO) {
+                runCatching { orchestrator.uninstallClone(clone.clonePackageName) }
+            }
+            if (isFinishing || isDestroyed) return@launch
+            clearBusyState()
+
+            outcome.onSuccess { res ->
+                val summary = if (res.succeeded) {
+                    val modeTag = if (res.installMode == InstallMode.SHIZUKU_SILENT) "Shizuku 静默" else "系统卸载"
+                    "已卸载「${res.displayName}」（$modeTag）"
+                } else {
+                    "「${res.displayName}」未完成卸载：${res.errorMessage ?: "已取消"}"
+                }
+                tvStatusBar.text = summary
+                Toast.makeText(this@MainActivity, summary, Toast.LENGTH_LONG).show()
+                loadAllState(silentStatus = true)
+            }.onFailure { err ->
+                val msg = "卸载分身失败：${err.message ?: err.javaClass.simpleName}"
+                tvStatusBar.text = msg
+                Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+                applyCurrentTabFilter()
+            }
+        }
+    }
+
+    private fun startGroupUninstall(group: InstalledCloneGroup) {
+        if (busyOperationLabel != null) return
+        setBusyState(
+            label = "整组卸载",
+            title = "正在批量卸载「${group.sourceDisplayName}」名下 ${group.clones.size} 个分身…",
+            detail = "正版源应用将完好保留…",
+            indeterminate = false,
+            maxProgress = group.clones.size * 100,
+        )
+
+        lifecycleScope.launch {
+            val outcome = withContext(Dispatchers.IO) {
+                runCatching {
+                    orchestrator.uninstallClonesForSource(
+                        sourcePackageName = group.sourcePackageName,
+                        onProgress = { progress ->
+                            runOnUiThread {
+                                if (!isFinishing && !isDestroyed) {
+                                    renderLifecycleProgress(group.sourceDisplayName, progress)
+                                }
+                            }
+                        },
+                    )
+                }
+            }
+            if (isFinishing || isDestroyed) return@launch
+            clearBusyState()
+
+            outcome.onSuccess { batch ->
+                val modeDesc = formatBatchMode(batch.installModeUsed, batch.fellBackToSystemInstaller)
+                val summary = if (batch.failedCount == 0) {
+                    "已批量卸载「${group.sourceDisplayName}」全部 ${batch.succeededCount} 个分身（$modeDesc）"
+                } else {
+                    "「${group.sourceDisplayName}」整组卸载完成：成功 ${batch.succeededCount} 个，未完成 ${batch.failedCount} 个（$modeDesc）"
+                }
+                tvStatusBar.text = summary
+                Toast.makeText(this@MainActivity, summary, Toast.LENGTH_LONG).show()
+                loadAllState(silentStatus = true)
+            }.onFailure { err ->
+                val msg = "整组批量卸载失败：${err.message ?: err.javaClass.simpleName}"
+                tvStatusBar.text = msg
+                Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+                applyCurrentTabFilter()
             }
         }
     }
 
     private fun openBatchCreateDialog(item: SourceAppCatalogItem) {
-        if (!item.canCreateClone || busyPackageName != null || isOpeningDialog) return
+        if (!item.canCreateClone || busyOperationLabel != null || isOpeningDialog) return
         isOpeningDialog = true
 
         lifecycleScope.launch {
@@ -252,16 +678,15 @@ class MainActivity : AppCompatActivity() {
         count: Int,
         remark: String?,
     ) {
-        if (busyPackageName != null) return
-        busyPackageName = item.packageName
-        applyFilter(etSearch.text?.toString().orEmpty())
-
-        layoutBatchProgress.visibility = View.VISIBLE
-        pbBatchProgress.max = count * 100
-        pbBatchProgress.progress = 0
-        tvBatchProgressTitle.text = "正在为「${item.displayName}」批量创建 $count 个分身实例…"
-        tvBatchProgressDetail.text = "正在分配递增分身槽位并准备桌面角标图标…"
-        tvStatusBar.text = tvBatchProgressTitle.text
+        if (busyOperationLabel != null) return
+        busySourcePackageName = item.packageName
+        setBusyState(
+            label = "批量创建",
+            title = "正在为「${item.displayName}」批量创建 $count 个分身实例…",
+            detail = "正在分配递增分身槽位并准备桌面角标图标…",
+            indeterminate = false,
+            maxProgress = count * 100,
+        )
 
         lifecycleScope.launch {
             val outcome = withContext(Dispatchers.IO) {
@@ -284,16 +709,11 @@ class MainActivity : AppCompatActivity() {
             }
 
             if (isFinishing || isDestroyed) return@launch
-            busyPackageName = null
-            layoutBatchProgress.visibility = View.GONE
-            updateShizukuStatusUi()
+            busySourcePackageName = null
+            clearBusyState()
 
             outcome.onSuccess { batch ->
-                val modeDesc = when {
-                    batch.fellBackToSystemInstaller -> "Shizuku 静默（中途已平滑回退系统安装器）"
-                    batch.installModeUsed == InstallMode.SHIZUKU_SILENT -> "Shizuku 静默队列"
-                    else -> "系统安装器回退"
-                }
+                val modeDesc = formatBatchMode(batch.installModeUsed, batch.fellBackToSystemInstaller)
                 val summary = if (batch.failedCount == 0) {
                     "已完成 ${batch.succeededCount}/${batch.requestedCount} 个「${item.displayName}」分身创建（$modeDesc，槽位 ${batch.allocatedSlots.joinToString("、") { "#$it" }}）"
                 } else {
@@ -301,10 +721,13 @@ class MainActivity : AppCompatActivity() {
                     val detail = if (!firstError.isNullOrBlank()) "：$firstError" else ""
                     "「${item.displayName}」批量完成：成功 ${batch.succeededCount} 个，未完成 ${batch.failedCount} 个（$modeDesc）$detail"
                 }
-                defaultStatusSummary = summary
                 tvStatusBar.text = summary
                 Toast.makeText(this@MainActivity, summary, Toast.LENGTH_LONG).show()
-                loadCatalogAndKeyFingerprint()
+                if (batch.succeededCount > 0) {
+                    activeTab = HomeTab.INSTALLED_CLONES
+                    renderTabChrome()
+                }
+                loadAllState(silentStatus = true)
             }.onFailure { err ->
                 val msg = when (err) {
                     is IncompatibleSourceAppException -> err.message ?: "该源应用架构不兼容"
@@ -312,9 +735,36 @@ class MainActivity : AppCompatActivity() {
                 }
                 tvStatusBar.text = msg
                 Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
-                applyFilter(etSearch.text?.toString().orEmpty())
+                applyCurrentTabFilter()
             }
         }
+    }
+
+    private fun setBusyState(
+        label: String,
+        title: String,
+        detail: String,
+        indeterminate: Boolean,
+        maxProgress: Int = 100,
+    ) {
+        busyOperationLabel = label
+        applyCurrentTabFilter()
+        layoutBatchProgress.visibility = View.VISIBLE
+        pbBatchProgress.isIndeterminate = indeterminate
+        if (!indeterminate) {
+            pbBatchProgress.max = maxProgress.coerceAtLeast(1)
+            pbBatchProgress.progress = 0
+        }
+        tvBatchProgressTitle.text = title
+        tvBatchProgressDetail.text = detail
+        tvStatusBar.text = title
+    }
+
+    private fun clearBusyState() {
+        busyOperationLabel = null
+        pbBatchProgress.isIndeterminate = false
+        layoutBatchProgress.visibility = View.GONE
+        updateShizukuStatusUi()
     }
 
     private fun renderBatchProgress(sourceDisplayName: String, progress: BatchCloneProgress) {
@@ -325,12 +775,39 @@ class MainActivity : AppCompatActivity() {
             BatchCloneStage.COMPLETED_ITEM, BatchCloneStage.FAILED_ITEM -> 100
         }
         val overallProgress = ((progress.currentIndex - 1) * 100 + stageWeight).coerceIn(0, progress.totalCount * 100)
+        pbBatchProgress.isIndeterminate = false
         pbBatchProgress.max = progress.totalCount * 100
         pbBatchProgress.progress = overallProgress
         tvBatchProgressTitle.text =
             "批量创建「$sourceDisplayName」(${progress.currentIndex}/${progress.totalCount}) · $modeTag"
         tvBatchProgressDetail.text = progress.message
         tvStatusBar.text = progress.message
+    }
+
+    private fun renderLifecycleProgress(sourceDisplayName: String, progress: BatchLifecycleProgress) {
+        val opLabel = when (progress.operation) {
+            BatchLifecycleOperation.OVERLAY_UPGRADE -> "无损覆盖升级"
+            BatchLifecycleOperation.UNINSTALL -> "整组批量卸载"
+        }
+        val modeTag = if (progress.installMode == InstallMode.SHIZUKU_SILENT) "Shizuku 静默" else "系统确认"
+        val stageWeight = when (progress.stage) {
+            BatchLifecycleStage.PROCESSING -> 50
+            BatchLifecycleStage.COMPLETED_ITEM, BatchLifecycleStage.FAILED_ITEM -> 100
+        }
+        val overallProgress = ((progress.currentIndex - 1) * 100 + stageWeight).coerceIn(0, progress.totalCount * 100)
+        pbBatchProgress.isIndeterminate = false
+        pbBatchProgress.max = progress.totalCount * 100
+        pbBatchProgress.progress = overallProgress
+        tvBatchProgressTitle.text =
+            "$opLabel「$sourceDisplayName」(${progress.currentIndex}/${progress.totalCount}) · $modeTag"
+        tvBatchProgressDetail.text = progress.message
+        tvStatusBar.text = progress.message
+    }
+
+    private fun formatBatchMode(mode: InstallMode, fellBack: Boolean): String = when {
+        fellBack -> "Shizuku 静默（中途已平滑回退系统确认）"
+        mode == InstallMode.SHIZUKU_SILENT -> "Shizuku 静默队列"
+        else -> "系统标准确认"
     }
 
     private class SourceAppAdapter(
@@ -340,10 +817,12 @@ class MainActivity : AppCompatActivity() {
 
         private var items: List<SourceAppCatalogItem> = emptyList()
         private var busyPackage: String? = null
+        private var anyBusy: Boolean = false
 
-        fun submit(newItems: List<SourceAppCatalogItem>, busyPackageName: String?) {
+        fun submit(newItems: List<SourceAppCatalogItem>, busyPackageName: String?, globalBusy: Boolean) {
             items = newItems
             busyPackage = busyPackageName
+            anyBusy = globalBusy
             notifyDataSetChanged()
         }
 
@@ -374,7 +853,7 @@ class MainActivity : AppCompatActivity() {
             if (item.canCreateClone) {
                 holder.tvWarning.visibility = View.GONE
                 val isBusy = busyPackage == item.packageName
-                holder.btnCreate.isEnabled = busyPackage == null
+                holder.btnCreate.isEnabled = !anyBusy
                 holder.btnCreate.text = if (isBusy) "批量构建中…" else "批量创建"
                 holder.btnCreate.setOnClickListener { onCreateClick(item) }
             } else {

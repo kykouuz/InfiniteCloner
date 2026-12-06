@@ -3,6 +3,12 @@
     <string name="app_name">InfiniteCloner</string>
     <string name="manager_subtitle">常规应用无限分身管理器</string>
     <string name="search_hint">搜索已安装的第三方源应用名称或包名…</string>
+    <string name="search_clones_hint">搜索已装分身备注、源应用名称或包名…</string>
+    <string name="tab_installed_clones">已装分身</string>
+    <string name="tab_create_clones">新建分身</string>
+    <string name="empty_clones_title">还没有已安装的分身实例</string>
+    <string name="empty_clones_desc">切换到「新建分身」选择任意兼容的 64 位源应用，即可无限创建独立分身实例并在此分组集中管理。</string>
+    <string name="empty_clones_cta">去选择源应用创建分身</string>
     <string name="source_notice">使用边界说明：请始终保留官方正版源应用不卸载；常规应用分身内请使用学号、手机号验证码或账号密码登录（不支持拉起主微信/QQ 快捷授权或跨应用跳转支付）；各分身实例独立运行，关闭管理器不影响使用。</string>
     <string name="create_clone_batch">批量创建</string>
     <string name="shizuku_authorize_button">立即授权</string>
@@ -13,4 +19,16 @@
     <string name="batch_remark_hint">如「张三」「测试班」；留空默认显示“源应用名 #槽位”</string>
     <string name="batch_confirm_button">开始批量创建</string>
     <string name="batch_cancel_button">取消</string>
+    <string name="action_launch_clone">启动</string>
+    <string name="action_keep_alive">保活/权限</string>
+    <string name="action_edit_remark">改备注</string>
+    <string name="action_device_reset">换机重置</string>
+    <string name="action_uninstall">卸载</string>
+    <string name="action_group_add">+ 新建</string>
+    <string name="action_group_uninstall">整组卸载</string>
+    <string name="action_group_upgrade">一键无损覆盖升级</string>
+    <string name="edit_remark_title">修改分身备注名称</string>
+    <string name="edit_remark_hint">输入新备注（留空将恢复默认“源应用名 #槽位”）</string>
+    <string name="edit_remark_notice">将以同一本机独享签名免卸载原地覆盖安装，完整保留原有本地登录数据与虚拟设备档案。</string>
+    <string name="confirm_save_remark">无损覆盖生效</string>
 </resources>

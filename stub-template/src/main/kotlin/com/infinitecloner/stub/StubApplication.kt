@@ -46,6 +46,7 @@ class StubApplication : Application() {
                 seedJson = seedJson,
                 privateStorageDir = base.filesDir,
                 sourceAppProbe = { targetPkg -> probeSourceApp(base, targetPkg) },
+                additionalDataDirsToWipe = collectCloneDataDirsForReset(base),
             )
         } catch (t: Throwable) {
             recordStartupFailure(
@@ -99,6 +100,27 @@ class StubApplication : Application() {
                 )
             }
         }
+    }
+
+    private fun collectCloneDataDirsForReset(base: Context): List<File> {
+        val dirs = mutableListOf<File>()
+        val dataDir = base.dataDir
+        if (dataDir != null && dataDir.isDirectory) {
+            dirs += File(dataDir, "shared_prefs")
+            dirs += File(dataDir, "databases")
+            dirs += File(dataDir, "cache")
+            dirs += File(dataDir, "code_cache")
+            dirs += File(dataDir, "no_backup")
+            dataDir.listFiles()?.forEach { child ->
+                if (child.isDirectory && child.name.startsWith("app_")) {
+                    dirs += child
+                }
+            }
+        }
+        runCatching { base.getExternalFilesDir(null)?.parentFile }.getOrNull()?.let { externalAppDir ->
+            dirs += externalAppDir
+        }
+        return dirs
     }
 
     private fun recordStartupFailure(

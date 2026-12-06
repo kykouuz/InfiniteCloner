@@ -110,6 +110,120 @@ data class BatchCloneResult(
     val failedCount: Int get() = items.size - succeededCount
 }
 
+enum class CloneVersionSyncStatus {
+    SYNCED,
+    AUTO_HOT_SYNCED,
+    NEEDS_OVERLAY_UPGRADE,
+    SOURCE_MISSING,
+}
+
+data class InstalledCloneInfo(
+    val sourcePackageName: String,
+    val sourceDisplayName: String,
+    val clonePackageName: String,
+    val displayName: String,
+    val slotNumber: Int,
+    val remark: String?,
+    val seedVersion: Int,
+    val builtForSourceVersionCode: Long,
+    val currentSourceVersionCode: Long?,
+    val currentSourceVersionName: String?,
+    val virtualDeviceProfile: VirtualDeviceProfile?,
+    val profileDigest: String,
+    val syncStatus: CloneVersionSyncStatus,
+    val addedPermissions: List<String> = emptyList(),
+    val addedForegroundServiceTypes: Int = 0,
+)
+
+data class InstalledCloneGroup(
+    val sourcePackageName: String,
+    val sourceDisplayName: String,
+    val sourceVersionName: String?,
+    val sourceVersionCode: Long?,
+    val isSourceInstalled: Boolean,
+    val clones: List<InstalledCloneInfo>,
+    val needsOverlayUpgrade: Boolean,
+    val hasVersionUpdate: Boolean,
+    val pendingUpgradeCount: Int,
+)
+
+enum class DataClearMode {
+    SHIZUKU_PM_CLEAR,
+    DEFERRED_SELF_WIPE,
+    NONE,
+}
+
+data class CloneOperationResult(
+    val sourcePackageName: String,
+    val clonePackageName: String,
+    val slotNumber: Int,
+    val displayName: String,
+    val remark: String?,
+    val apkFile: File?,
+    val signingCertificateSha256: String?,
+    val virtualDeviceProfile: VirtualDeviceProfile?,
+    val previousVirtualDeviceProfile: VirtualDeviceProfile? = null,
+    val seedVersion: Int,
+    val installMode: InstallMode,
+    val succeeded: Boolean,
+    val dataClearMode: DataClearMode = DataClearMode.NONE,
+    val errorMessage: String? = null,
+)
+
+enum class BatchLifecycleOperation {
+    OVERLAY_UPGRADE,
+    UNINSTALL,
+}
+
+enum class BatchLifecycleStage {
+    PROCESSING,
+    COMPLETED_ITEM,
+    FAILED_ITEM,
+}
+
+data class BatchLifecycleProgress(
+    val operation: BatchLifecycleOperation,
+    val currentIndex: Int,
+    val totalCount: Int,
+    val slotNumber: Int,
+    val clonePackageName: String,
+    val cloneDisplayName: String,
+    val stage: BatchLifecycleStage,
+    val installMode: InstallMode,
+    val message: String,
+)
+
+data class BatchUpgradeResult(
+    val sourcePackageName: String,
+    val totalCount: Int,
+    val items: List<CloneOperationResult>,
+    val installModeUsed: InstallMode,
+    val fellBackToSystemInstaller: Boolean = false,
+) {
+    val succeededCount: Int get() = items.count { it.succeeded }
+    val failedCount: Int get() = items.size - succeededCount
+}
+
+data class UninstallItemResult(
+    val clonePackageName: String,
+    val slotNumber: Int,
+    val displayName: String,
+    val installMode: InstallMode,
+    val succeeded: Boolean,
+    val errorMessage: String? = null,
+)
+
+data class BatchUninstallResult(
+    val sourcePackageName: String,
+    val totalCount: Int,
+    val items: List<UninstallItemResult>,
+    val installModeUsed: InstallMode,
+    val fellBackToSystemInstaller: Boolean = false,
+) {
+    val succeededCount: Int get() = items.count { it.succeeded }
+    val failedCount: Int get() = items.size - succeededCount
+}
+
 class IncompatibleSourceAppException(
     val packageName: String,
     message: String,
@@ -121,9 +235,24 @@ interface ClonePlatformGateway {
     fun loadAppIconPng(packageName: String): ByteArray? = null
     fun canRequestSystemInstalls(): Boolean = true
     fun openInstallPermissionSettings() = Unit
+    fun requestUninstallPackage(packageName: String): Boolean = false
+    fun launchPackage(packageName: String): Boolean = false
+    fun openKeepAliveSettings(packageName: String): Boolean = false
 }
 
 interface PrivilegedApkInstaller {
     fun status(): ShizukuStatus
     fun installSilently(apkFile: File, clonePackageName: String): InstallOutcome
+    fun uninstallSilently(packageName: String): InstallOutcome = InstallOutcome(
+        succeeded = false,
+        mode = InstallMode.SHIZUKU_SILENT,
+        message = "当前安装器不支持 Shizuku 静默卸载",
+        requiresFallback = true,
+    )
+    fun clearAppDataSilently(packageName: String): InstallOutcome = InstallOutcome(
+        succeeded = false,
+        mode = InstallMode.SHIZUKU_SILENT,
+        message = "当前安装器不支持 Shizuku 静默清空应用数据",
+        requiresFallback = true,
+    )
 }

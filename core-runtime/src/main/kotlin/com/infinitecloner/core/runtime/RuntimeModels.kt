@@ -21,6 +21,7 @@ data class CloneSeed(
     val createdAtEpochMs: Long,
     val virtualDeviceProfile: VirtualDeviceProfile? = null,
     val customRemark: String? = null,
+    val wipeDataOnApply: Boolean = false,
 )
 
 data class SourceAppRuntimeInfo(
@@ -56,6 +57,7 @@ sealed class BootstrapDecision {
         val seed: CloneSeed,
         val sourceInfo: SourceAppRuntimeInfo,
         val virtualDeviceProfile: VirtualDeviceProfile,
+        val performedSelfWipe: Boolean = false,
     ) : BootstrapDecision()
 
     data class ShowRecoveryGuide(
