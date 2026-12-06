@@ -1,0 +1,86 @@
+package com.infinitecloner.core.runtime
+
+import java.io.File
+
+object StubRuntime {
+    private const val STATE_FILE_NAME = "ic_clone_state.json"
+
+    fun bootstrap(
+        seedJson: String?,
+        privateStorageDir: File,
+        sourceAppProbe: (targetPackageName: String) -> SourceAppRuntimeInfo?,
+    ): BootstrapDecision {
+        privateStorageDir.mkdirs()
+        val stateFile = File(privateStorageDir, STATE_FILE_NAME)
+        val seed = loadOrPersistSeed(seedJson, stateFile)
+            ?: return BootstrapDecision.ShowStartupError(
+                title = "分身初始化失败",
+                sanitizedSummary = "未找到有效的分身引导配置（ic_clone_seed.json）",
+                crashLogFile = null,
+            )
+
+        val sourceInfo = sourceAppProbe(seed.targetPackageName)
+        if (sourceInfo == null) {
+            return BootstrapDecision.ShowRecoveryGuide(
+                targetPackageName = seed.targetPackageName,
+                sourceDisplayName = seed.sourceDisplayName,
+                cloneDisplayName = seed.cloneDisplayName,
+                slotNumber = seed.slotNumber,
+                title = "正版源应用未安装",
+                message = buildString {
+                    append("当前分身实例「").append(seed.cloneDisplayName).append("」（分身槽位 #")
+                    append(seed.slotNumber).append("）依赖官方正版源应用「")
+                    append(seed.sourceDisplayName).append("」（").append(seed.targetPackageName)
+                    append("）才能运行。\n\n")
+                    append("请前往应用商店重新安装官方正版「").append(seed.sourceDisplayName)
+                    append("」，然后返回此处重新启动。\n")
+                    append("放心：本分身实例的本地数据与登录状态均完整保留，无需卸载本分身。")
+                },
+            )
+        }
+
+        return BootstrapDecision.LaunchSourceApp(
+            seed = seed,
+            sourceInfo = sourceInfo,
+        )
+    }
+
+    fun recordCrash(
+        privateStorageDir: File,
+        threadName: String,
+        throwable: Throwable,
+        clonePackageName: String,
+        targetPackageName: String?,
+    ): CrashRecord {
+        return CrashLogStore.record(
+            privateStorageDir = privateStorageDir,
+            threadName = threadName,
+            throwable = throwable,
+            clonePackageName = clonePackageName,
+            targetPackageName = targetPackageName,
+        )
+    }
+
+    fun readLatestCrashSummary(privateStorageDir: File): String? {
+        return CrashLogStore.readLatest(privateStorageDir)
+    }
+
+    private fun loadOrPersistSeed(seedJson: String?, stateFile: File): CloneSeed? {
+        val assetSeed = seedJson?.takeIf { it.isNotBlank() }?.let { CloneSeedCodec.decode(it) }
+        val persistedSeed = if (stateFile.isFile) {
+            runCatching { CloneSeedCodec.decode(stateFile.readText(Charsets.UTF_8)) }.getOrNull()
+        } else {
+            null
+        }
+
+        val activeSeed = when {
+            assetSeed != null && (persistedSeed == null || assetSeed.seedVersion >= persistedSeed.seedVersion) -> {
+                stateFile.writeText(CloneSeedCodec.encode(assetSeed), Charsets.UTF_8)
+                assetSeed
+            }
+            persistedSeed != null -> persistedSeed
+            else -> null
+        }
+        return activeSeed
+    }
+}

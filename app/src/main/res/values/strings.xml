@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">InfiniteCloner</string>
+    <string name="manager_subtitle">常规应用无限分身管理器</string>
+    <string name="search_hint">搜索已安装的第三方源应用名称或包名…</string>
+    <string name="source_notice">提示：官方正版源应用是分身实例共享的基准代码，日常使用请保留正版源应用；各分身实例独立运行，关闭分身管理器不影响已装分身启动。</string>
+    <string name="create_clone_slot1">创建分身 #1</string>
+    <string name="incompatible_btn">架构不支持</string>
+    <string name="creating_clone">正在生成并签名分身安装包…</string>
+</resources>

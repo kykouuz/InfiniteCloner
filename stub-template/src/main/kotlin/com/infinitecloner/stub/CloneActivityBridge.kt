@@ -1,0 +1,237 @@
+package com.infinitecloner.stub
+
+import android.app.Activity
+import android.app.Instrumentation
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ActivityInfo
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.IBinder
+import android.os.Message
+import android.util.Log
+
+internal object CloneIntentRewriter {
+    const val EXTRA_TARGET_INTENT = "com.infinitecloner.stub.EXTRA_TARGET_INTENT"
+
+    private val STUB_MANIFEST_ACTIVITIES = setOf(
+        StubLauncherActivity::class.java.name,
+        RecoveryGuideActivity::class.java.name,
+        StubProxyActivity::class.java.name,
+        StubProxyActivitySingleTop::class.java.name,
+        StubProxyActivitySingleTask::class.java.name,
+        StubProxyActivitySingleInstance::class.java.name,
+    )
+
+    fun wrapIfNeeded(intent: Intent): Intent {
+        if (intent.hasExtra(EXTRA_TARGET_INTENT)) return intent
+        val clonePkg = StubRuntimeSession.clonePackageName
+        val targetPkg = StubRuntimeSession.targetPackageName ?: return intent
+        val component = intent.component ?: return intent
+
+        val isSourceOrClonePkg = component.packageName == targetPkg || component.packageName == clonePkg
+        if (!isSourceOrClonePkg) return intent
+        if (component.className in STUB_MANIFEST_ACTIVITIES) return intent
+
+        val targetClassName = resolveFullClassName(targetPkg, component.className)
+        val activityInfo = StubRuntimeSession.sourceActivities[targetClassName]
+        val proxyClassName = selectProxyActivityClass(activityInfo?.launchMode ?: ActivityInfo.LAUNCH_MULTIPLE)
+
+        val cleanTarget = Intent(intent).apply {
+            setComponent(ComponentName(clonePkg, targetClassName))
+        }
+        return Intent().apply {
+            setClassName(clonePkg, proxyClassName)
+            setFlags(intent.flags)
+            putExtra(EXTRA_TARGET_INTENT, cleanTarget)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    fun unwrapTargetIntent(proxyIntent: Intent?): Intent? {
+        if (proxyIntent == null) return null
+        proxyIntent.setExtrasClassLoader(StubRuntimeSession.cloneClassLoader ?: javaClass.classLoader)
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            proxyIntent.getParcelableExtra(EXTRA_TARGET_INTENT, Intent::class.java)
+        } else {
+            proxyIntent.getParcelableExtra(EXTRA_TARGET_INTENT)
+        }
+    }
+
+    fun buildPatchedActivityInfo(targetClassName: String): ActivityInfo? {
+        val sourceInfo = StubRuntimeSession.sourceActivities[targetClassName] ?: return null
+        val stubAppInfo = StubRuntimeSession.stubApplicationInfo ?: return null
+        return ActivityInfo(sourceInfo).apply {
+            packageName = StubRuntimeSession.clonePackageName
+            applicationInfo = stubAppInfo
+            if (theme == 0) {
+                theme = StubRuntimeSession.sourceApplicationTheme
+            }
+        }
+    }
+
+    private fun resolveFullClassName(pkg: String, rawClassName: String): String {
+        return when {
+            rawClassName.startsWith(".") -> "$pkg$rawClassName"
+            '.' !in rawClassName -> "$pkg.$rawClassName"
+            else -> rawClassName
+        }
+    }
+
+    private fun selectProxyActivityClass(launchMode: Int): String = when (launchMode) {
+        ActivityInfo.LAUNCH_SINGLE_TOP -> StubProxyActivitySingleTop::class.java.name
+        ActivityInfo.LAUNCH_SINGLE_TASK -> StubProxyActivitySingleTask::class.java.name
+        ActivityInfo.LAUNCH_SINGLE_INSTANCE -> StubProxyActivitySingleInstance::class.java.name
+        else -> StubProxyActivity::class.java.name
+    }
+}
+
+internal class CloneInstrumentation(
+    private val base: Instrumentation,
+) : Instrumentation() {
+
+    @Suppress("unused")
+    fun execStartActivity(
+        who: Context,
+        contextThread: IBinder,
+        token: IBinder?,
+        target: Activity?,
+        intent: Intent,
+        requestCode: Int,
+        options: Bundle?,
+    ): ActivityResult? {
+        val rewritten = CloneIntentRewriter.wrapIfNeeded(intent)
+        val method = AndroidReflection.findMethod(
+            base.javaClass,
+            "execStartActivity",
+            Context::class.java,
+            IBinder::class.java,
+            IBinder::class.java,
+            Activity::class.java,
+            Intent::class.java,
+            Int::class.javaPrimitiveType!!,
+            Bundle::class.java,
+        ) ?: error("Instrumentation.execStartActivity(Activity) not found")
+        return method.invoke(base, who, contextThread, token, target, rewritten, requestCode, options) as? ActivityResult
+    }
+
+    @Suppress("unused")
+    fun execStartActivity(
+        who: Context,
+        contextThread: IBinder,
+        token: IBinder?,
+        target: String?,
+        intent: Intent,
+        requestCode: Int,
+        options: Bundle?,
+    ): ActivityResult? {
+        val rewritten = CloneIntentRewriter.wrapIfNeeded(intent)
+        val method = AndroidReflection.findMethod(
+            base.javaClass,
+            "execStartActivity",
+            Context::class.java,
+            IBinder::class.java,
+            IBinder::class.java,
+            String::class.java,
+            Intent::class.java,
+            Int::class.javaPrimitiveType!!,
+            Bundle::class.java,
+        ) ?: error("Instrumentation.execStartActivity(String) not found")
+        return method.invoke(base, who, contextThread, token, target, rewritten, requestCode, options) as? ActivityResult
+    }
+
+    override fun newActivity(cl: ClassLoader, className: String, intent: Intent): Activity {
+        val unwrapped = CloneIntentRewriter.unwrapTargetIntent(intent)
+        val realClassName = unwrapped?.component?.className ?: className
+        val effectiveCl = StubRuntimeSession.cloneClassLoader ?: cl
+        return try {
+            effectiveCl.loadClass(realClassName).getDeclaredConstructor().newInstance() as Activity
+        } catch (t: Throwable) {
+            Log.e(TAG, "Failed instantiating activity $realClassName, falling back to base", t)
+            base.newActivity(effectiveCl, realClassName, unwrapped ?: intent)
+        }
+    }
+
+    override fun callActivityOnCreate(activity: Activity, icicle: Bundle?) {
+        base.callActivityOnCreate(activity, icicle)
+    }
+
+    override fun callActivityOnNewIntent(activity: Activity, intent: Intent?) {
+        val unwrapped = CloneIntentRewriter.unwrapTargetIntent(intent) ?: intent
+        base.callActivityOnNewIntent(activity, unwrapped)
+    }
+
+    companion object {
+        private const val TAG = "CloneInstrumentation"
+    }
+}
+
+internal class CloneTransactionCallback(
+    private val originalCallback: Handler.Callback?,
+) : Handler.Callback {
+
+    override fun handleMessage(msg: Message): Boolean {
+        if (msg.what == EXECUTE_TRANSACTION && msg.obj != null) {
+            runCatching { patchClientTransaction(msg.obj) }
+                .onFailure { Log.e(TAG, "Failed patching ClientTransaction", it) }
+        }
+        return originalCallback?.handleMessage(msg) ?: false
+    }
+
+    private fun patchClientTransaction(transaction: Any) {
+        val items = collectTransactionItems(transaction)
+        for (item in items) {
+            when (item.javaClass.name) {
+                LAUNCH_ACTIVITY_ITEM -> patchLaunchActivityItem(item)
+                NEW_INTENT_ITEM -> patchNewIntentItem(item)
+            }
+        }
+    }
+
+    private fun collectTransactionItems(transaction: Any): List<Any> {
+        val result = mutableListOf<Any>()
+        // Android 14/15: mTransactionItems
+        (AndroidReflection.getFieldValue(transaction, "mTransactionItems") as? List<*>)?.forEach {
+            if (it != null) result += it
+        }
+        // Android 9-13 fallback: mActivityCallbacks
+        (AndroidReflection.getFieldValue(transaction, "mActivityCallbacks") as? List<*>)?.forEach {
+            if (it != null) result += it
+        }
+        return result
+    }
+
+    private fun patchLaunchActivityItem(item: Any) {
+        val rawIntent = AndroidReflection.getFieldValue(item, "mIntent") as? Intent ?: return
+        val targetIntent = CloneIntentRewriter.unwrapTargetIntent(rawIntent) ?: return
+        val targetClassName = targetIntent.component?.className ?: return
+
+        AndroidReflection.setFieldValue(item, "mIntent", targetIntent)
+        val patchedInfo = CloneIntentRewriter.buildPatchedActivityInfo(targetClassName)
+        if (patchedInfo != null) {
+            AndroidReflection.setFieldValue(item, "mInfo", patchedInfo)
+        }
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun patchNewIntentItem(item: Any) {
+        val intents = AndroidReflection.getFieldValue(item, "mIntents") as? MutableList<Any> ?: return
+        for (i in intents.indices) {
+            val referrerIntent = intents[i] as? Intent ?: continue
+            val targetIntent = CloneIntentRewriter.unwrapTargetIntent(referrerIntent) ?: continue
+            referrerIntent.component = targetIntent.component
+            referrerIntent.action = targetIntent.action
+            referrerIntent.data = targetIntent.data
+            referrerIntent.replaceExtras(targetIntent.extras)
+        }
+    }
+
+    companion object {
+        private const val TAG = "CloneTxCallback"
+        private const val EXECUTE_TRANSACTION = 159
+        private const val LAUNCH_ACTIVITY_ITEM = "android.app.servertransaction.LaunchActivityItem"
+        private const val NEW_INTENT_ITEM = "android.app.servertransaction.NewIntentItem"
+    }
+}

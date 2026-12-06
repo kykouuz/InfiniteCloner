@@ -1,0 +1,323 @@
+package com.infinitecloner.core.clone
+
+import com.android.apksig.ApkVerifier
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+import java.security.MessageDigest
+import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
+import java.util.zip.ZipOutputStream
+
+class CloneOrchestratorTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    @Test
+    fun listsNonSystemSourceAppsAndBlocks32BitOnlyAppsFromCloneCreation() {
+        val pureJavaApk = createDummyApk("pure_java.apk", entries = listOf("classes.dex"))
+        val arm64Apk = createDummyApk(
+            "arm64_app.apk",
+            entries = listOf("classes.dex", "lib/armeabi-v7a/libfoo.so", "lib/arm64-v8a/libfoo.so"),
+        )
+        val arm32OnlyApk = createDummyApk(
+            "arm32_only.apk",
+            entries = listOf("classes.dex", "lib/armeabi-v7a/liblegacy.so"),
+        )
+        val systemApk = createDummyApk("system_app.apk", entries = listOf("classes.dex"))
+
+        val fakeGateway = FakeClonePlatformGateway(
+            apps = listOf(
+                InstalledSourceApp(
+                    packageName = "mark.via",
+                    displayName = "Via",
+                    versionName = "6.8.0",
+                    versionCode = 20251024L,
+                    baseApkPath = pureJavaApk,
+                    isSystemApp = false,
+                ),
+                InstalledSourceApp(
+                    packageName = "com.example.modern64",
+                    displayName = "Modern64",
+                    versionName = "2.1.0",
+                    versionCode = 21L,
+                    baseApkPath = arm64Apk,
+                    isSystemApp = false,
+                ),
+                InstalledSourceApp(
+                    packageName = "com.example.legacy32",
+                    displayName = "Legacy32",
+                    versionName = "1.0.0",
+                    versionCode = 1L,
+                    baseApkPath = arm32OnlyApk,
+                    isSystemApp = false,
+                ),
+                InstalledSourceApp(
+                    packageName = "com.android.settings",
+                    displayName = "Settings",
+                    versionName = "15",
+                    versionCode = 35L,
+                    baseApkPath = systemApk,
+                    isSystemApp = true,
+                ),
+            ),
+        )
+
+        val orchestrator = CloneOrchestrator(
+            platformGateway = fakeGateway,
+            storageDir = tempFolder.newFolder("storage"),
+            stubTemplateApkProvider = { tempFolder.newFile("unused_stub.apk") },
+        )
+
+        val catalog = orchestrator.listSourceApps()
+
+        assertEquals(3, catalog.size)
+        assertFalse(catalog.any { it.packageName == "com.android.settings" })
+
+        val viaItem = catalog.single { it.packageName == "mark.via" }
+        assertEquals(AbiCompatibility.COMPATIBLE, viaItem.abiCompatibility)
+        assertTrue(viaItem.canCreateClone)
+
+        val modernItem = catalog.single { it.packageName == "com.example.modern64" }
+        assertEquals(AbiCompatibility.COMPATIBLE, modernItem.abiCompatibility)
+        assertTrue(modernItem.canCreateClone)
+
+        val legacyItem = catalog.single { it.packageName == "com.example.legacy32" }
+        assertEquals(AbiCompatibility.INCOMPATIBLE_32BIT_ONLY, legacyItem.abiCompatibility)
+        assertFalse(legacyItem.canCreateClone)
+        assertNotNull(legacyItem.incompatibilityReason)
+        assertTrue(legacyItem.incompatibilityReason!!.contains("32"))
+
+        try {
+            orchestrator.createClone(sourcePackageName = "com.example.legacy32", slotNumber = 1)
+            fail("Expected IncompatibleSourceAppException for 32-bit-only source app")
+        } catch (expected: IncompatibleSourceAppException) {
+            assertEquals("com.example.legacy32", expected.packageName)
+            assertTrue(expected.message!!.contains("32"))
+        }
+
+        assertTrue(fakeGateway.installRequests.isEmpty())
+    }
+
+    @Test
+    fun initializesPerDeviceUniqueSigningKeyOnceAndPersistsAcrossRestarts() {
+        val deviceOneStorage = tempFolder.newFolder("device_one")
+        val deviceTwoStorage = tempFolder.newFolder("device_two")
+        val emptyGateway = FakeClonePlatformGateway(emptyList())
+
+        val firstLaunch = CloneOrchestrator(
+            platformGateway = emptyGateway,
+            storageDir = deviceOneStorage,
+            stubTemplateApkProvider = { tempFolder.newFile("unused_1.apk") },
+        )
+        val firstFingerprint = firstLaunch.signingCertificateSha256()
+
+        assertTrue(
+            "Expected 64-char hex SHA-256 fingerprint, got: $firstFingerprint",
+            firstFingerprint.matches(Regex("^[0-9a-f]{64}$")),
+        )
+
+        val secondLaunchSameDevice = CloneOrchestrator(
+            platformGateway = emptyGateway,
+            storageDir = deviceOneStorage,
+            stubTemplateApkProvider = { tempFolder.newFile("unused_2.apk") },
+        )
+        assertEquals(firstFingerprint, secondLaunchSameDevice.signingCertificateSha256())
+
+        val otherDevice = CloneOrchestrator(
+            platformGateway = emptyGateway,
+            storageDir = deviceTwoStorage,
+            stubTemplateApkProvider = { tempFolder.newFile("unused_3.apk") },
+        )
+        val otherDeviceFingerprint = otherDevice.signingCertificateSha256()
+        assertFalse(
+            "Two independent devices must not share the same signing certificate",
+            firstFingerprint == otherDeviceFingerprint,
+        )
+    }
+
+    @Test
+    fun buildsV2V3SignedCloneApkWithRewrittenManifestUniqueAuthoritiesAndAutonomousSeed() {
+        val sourceApk = createDummyApk("via_source.apk", entries = listOf("classes.dex"))
+        val stubFixture = loadStubTemplateFixture()
+        val fakeGateway = FakeClonePlatformGateway(
+            apps = listOf(
+                InstalledSourceApp(
+                    packageName = "mark.via",
+                    displayName = "Via",
+                    versionName = "6.8.0",
+                    versionCode = 20251024L,
+                    baseApkPath = sourceApk,
+                    requestedPermissions = listOf(
+                        "android.permission.INTERNET",
+                        "android.permission.CAMERA",
+                        "android.permission.QUERY_ALL_PACKAGES",
+                    ),
+                ),
+            ),
+        )
+
+        val orchestrator = CloneOrchestrator(
+            platformGateway = fakeGateway,
+            storageDir = tempFolder.newFolder("clone_storage"),
+            stubTemplateApkProvider = { stubFixture },
+        )
+
+        val slot1 = orchestrator.createClone(sourcePackageName = "mark.via", slotNumber = 1)
+        val slot2 = orchestrator.createClone(sourcePackageName = "mark.via", slotNumber = 2)
+
+        assertTrue(slot1.apkFile.isFile)
+        assertTrue("Clone APK should be compact (< 5 MB)", slot1.apkFile.length() < 5L * 1024 * 1024)
+        assertEquals("mark.via", slot1.sourcePackageName)
+        assertEquals(1, slot1.slotNumber)
+        assertEquals("Via #1", slot1.displayName)
+        assertTrue(slot1.installDispatched)
+        assertNotEquals("mark.via", slot1.clonePackageName)
+        assertNotEquals(CloneOrchestrator.STUB_TEMPLATE_PACKAGE, slot1.clonePackageName)
+        assertNotEquals(slot1.clonePackageName, slot2.clonePackageName)
+        assertEquals(slot1.signingCertificateSha256, slot2.signingCertificateSha256)
+        assertEquals(orchestrator.signingCertificateSha256(), slot1.signingCertificateSha256)
+        assertEquals(2, fakeGateway.installRequests.size)
+
+        // Official Android V2 (API 24-27) + V3 (API 28-35 / Android 15) signature verification via apksig
+        val verifyResult = ApkVerifier.Builder(slot1.apkFile)
+            .setMinCheckedPlatformVersion(24)
+            .setMaxCheckedPlatformVersion(35)
+            .build()
+            .verify()
+        assertTrue("APK verification failed: ${verifyResult.errors}", verifyResult.isVerified)
+        assertTrue("Expected V2 signature", verifyResult.isVerifiedUsingV2Scheme)
+        assertTrue("Expected V3 signature", verifyResult.isVerifiedUsingV3Scheme)
+        val verifiedCertSha256 = sha256Hex(verifyResult.signerCertificates.single().encoded)
+        assertEquals(orchestrator.signingCertificateSha256(), verifiedCertSha256)
+
+        // Verify Android 15 resources.arsc uncompressed + 4-byte aligned, autonomous seed, and rewritten binary manifest
+        ZipFile(slot1.apkFile).use { zip ->
+            val arscEntry = zip.getEntry("resources.arsc")
+            assertNotNull("resources.arsc must be present", arscEntry)
+            assertEquals("resources.arsc must be STORED for Android 11-15", ZipEntry.STORED, arscEntry.method)
+            val arscDataOffset = findZipEntryDataOffset(slot1.apkFile, "resources.arsc")
+            assertEquals("resources.arsc payload must be 4-byte aligned", 0L, arscDataOffset % 4L)
+
+            val seedEntry = zip.getEntry("assets/ic_clone_seed.json")
+            assertNotNull("assets/ic_clone_seed.json must be embedded", seedEntry)
+            val seedJson = zip.getInputStream(seedEntry).bufferedReader(Charsets.UTF_8).readText()
+            assertTrue(seedJson.contains("\"targetPackageName\":\"mark.via\""))
+            assertTrue(seedJson.contains("\"clonePackageName\":\"${slot1.clonePackageName}\""))
+            assertTrue(seedJson.contains("\"slotNumber\":1"))
+
+            val manifestBytes = zip.getInputStream(zip.getEntry("AndroidManifest.xml")).readBytes()
+            val decoded = BinaryManifestInspector.inspect(manifestBytes)
+            assertEquals(slot1.clonePackageName, decoded.packageName)
+            assertEquals("Via #1", decoded.applicationLabel)
+            assertTrue(
+                "Provider authorities must be rewritten and unique per clone",
+                decoded.providerAuthorities.isNotEmpty() &&
+                    decoded.providerAuthorities.all { auth ->
+                        auth.startsWith("${slot1.clonePackageName}.") &&
+                            !auth.contains(CloneOrchestrator.STUB_TEMPLATE_PACKAGE)
+                    },
+            )
+            assertEquals(2, decoded.providerAuthorities.size)
+            assertTrue("Should mirror INTERNET permission", "android.permission.INTERNET" in decoded.usesPermissions)
+            assertTrue("Should mirror CAMERA permission", "android.permission.CAMERA" in decoded.usesPermissions)
+            assertEquals(
+                "Duplicate permissions must not be inserted twice",
+                1,
+                decoded.usesPermissions.count { it == "android.permission.QUERY_ALL_PACKAGES" },
+            )
+        }
+
+        // Verify Slot #2 has distinct provider authorities so side-by-side install never conflicts
+        val slot1Authorities = ZipFile(slot1.apkFile).use { zip ->
+            BinaryManifestInspector.inspect(zip.getInputStream(zip.getEntry("AndroidManifest.xml")).readBytes()).providerAuthorities
+        }
+        val slot2Authorities = ZipFile(slot2.apkFile).use { zip ->
+            BinaryManifestInspector.inspect(zip.getInputStream(zip.getEntry("AndroidManifest.xml")).readBytes()).providerAuthorities
+        }
+        assertTrue(slot1Authorities.intersect(slot2Authorities.toSet()).isEmpty())
+    }
+
+    private fun loadStubTemplateFixture(): File {
+        val stream = requireNotNull(
+            javaClass.classLoader.getResourceAsStream("fixtures/stub-template-fixture.apk"),
+        ) { "Missing test fixture fixtures/stub-template-fixture.apk" }
+        val file = tempFolder.newFile("stub-template-fixture.apk")
+        stream.use { input -> file.outputStream().use { input.copyTo(it) } }
+        return file
+    }
+
+    private fun sha256Hex(bytes: ByteArray): String =
+        MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+
+    private fun findZipEntryDataOffset(apkFile: File, targetEntryName: String): Long {
+        val bytes = apkFile.readBytes()
+        // Locate End of Central Directory (PK\x05\x06)
+        var eocdOffset = -1
+        for (i in bytes.size - 22 downTo maxOf(0, bytes.size - 65557)) {
+            if (bytes[i] == 0x50.toByte() && bytes[i + 1] == 0x4b.toByte() &&
+                bytes[i + 2] == 0x05.toByte() && bytes[i + 3] == 0x06.toByte()
+            ) {
+                eocdOffset = i
+                break
+            }
+        }
+        require(eocdOffset >= 0) { "ZIP EOCD not found" }
+        val buf = java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        val cdSize = buf.getInt(eocdOffset + 12)
+        val cdOffset = buf.getInt(eocdOffset + 16)
+
+        var pos = cdOffset
+        val cdEnd = cdOffset + cdSize
+        while (pos + 46 <= cdEnd) {
+            require(buf.getInt(pos) == 0x02014b50) { "Invalid Central Directory header at $pos" }
+            val nameLen = buf.getShort(pos + 28).toInt() and 0xFFFF
+            val extraLen = buf.getShort(pos + 30).toInt() and 0xFFFF
+            val commentLen = buf.getShort(pos + 32).toInt() and 0xFFFF
+            val localHeaderOffset = buf.getInt(pos + 42).toLong() and 0xFFFFFFFFL
+            val name = String(bytes, pos + 46, nameLen, Charsets.UTF_8)
+            if (name == targetEntryName) {
+                val lfh = localHeaderOffset.toInt()
+                require(buf.getInt(lfh) == 0x04034b50) { "Invalid Local File Header at $lfh" }
+                val lfhNameLen = buf.getShort(lfh + 26).toInt() and 0xFFFF
+                val lfhExtraLen = buf.getShort(lfh + 28).toInt() and 0xFFFF
+                return localHeaderOffset + 30L + lfhNameLen + lfhExtraLen
+            }
+            pos += 46 + nameLen + extraLen + commentLen
+        }
+        error("Entry $targetEntryName not found in ZIP Central Directory")
+    }
+
+    private fun createDummyApk(name: String, entries: List<String>): File {
+        val file = tempFolder.newFile(name)
+        ZipOutputStream(file.outputStream()).use { zos ->
+            for (entry in entries) {
+                zos.putNextEntry(ZipEntry(entry))
+                zos.write(byteArrayOf(0x01, 0x02, 0x03))
+                zos.closeEntry()
+            }
+        }
+        return file
+    }
+
+    private class FakeClonePlatformGateway(
+        private val apps: List<InstalledSourceApp>,
+    ) : ClonePlatformGateway {
+        val installRequests = mutableListOf<Pair<File, String>>()
+
+        override fun listInstalledApps(): List<InstalledSourceApp> = apps
+
+        override fun requestInstallApk(apkFile: File, clonePackageName: String): Boolean {
+            installRequests += apkFile to clonePackageName
+            return true
+        }
+    }
+}

@@ -1,0 +1,25 @@
+# Gradle
+.gradle/
+build/
+**/build/
+local.properties
+
+# Android Studio / IntelliJ
+.idea/
+*.iml
+.cxx/
+captures/
+*.hprof
+
+# APKs & keystores
+*.apk
+!core-clone/src/test/resources/fixtures/stub-template-fixture.apk
+*.ap_
+*.aab
+*.jks
+*.keystore
+*.p12
+
+# OS
+.DS_Store
+Thumbs.db
