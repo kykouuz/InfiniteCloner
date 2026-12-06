@@ -10,7 +10,8 @@ import kotlin.system.exitProcess
 /**
  * Runs inside Shizuku's privileged shell/root UserService process.
  * Accepts an open read-only ParcelFileDescriptor so APK bytes stream directly over stdin to
- * `cmd package install -r -S <size>` without touching /data/local/tmp or app-private paths.
+ * `cmd package install -r -S <size>` without touching /data/local/tmp or app-private paths,
+ * and supports silent uninstall and data clearing strictly scoped to InfiniteCloner clone packages.
  */
 class ShizukuInstallUserService : IShizukuInstallService.Stub() {
 
@@ -83,61 +84,15 @@ class ShizukuInstallUserService : IShizukuInstallService.Stub() {
         val process = ProcessBuilder(command)
             .redirectErrorStream(true)
             .start()
-
-        val outputBuffer = StringBuffer()
-        val outputReaderThread = Thread {
-            runCatching {
-                BufferedReader(InputStreamReader(process.inputStream, Charsets.UTF_8)).use { reader ->
-                    var line = reader.readLine()
-                    while (line != null) {
-                        if (outputBuffer.isNotEmpty()) outputBuffer.append('\n')
-                        outputBuffer.append(line)
-                        line = reader.readLine()
-                    }
-                }
-            }
-        }.apply {
-            isDaemon = true
-            start()
-        }
-
-        val finished = process.waitFor(timeoutSeconds, TimeUnit.SECONDS)
-        if (!finished) {
-            process.destroyForcibly()
-            return "ERR:-2:$timeoutMessage"
-        }
-        outputReaderThread.join(2_000)
-
-        val exitCode = process.exitValue()
-        val output = outputBuffer.toString().trim()
-        return if (exitCode == 0 && output.contains("Success", ignoreCase = true)) {
-            "OK"
-        } else {
-            "ERR:$exitCode:${output.ifEmpty { "PackageManager 返回错误码 $exitCode" }}"
-        }
+        val (outputBuffer, readerThread) = startOutputCollector(process)
+        return awaitAndParseProcessOutput(process, outputBuffer, readerThread, timeoutSeconds, timeoutMessage)
     }
 
     private fun runStreamingInstall(command: List<String>, pfd: ParcelFileDescriptor): String {
         val process = ProcessBuilder(command)
             .redirectErrorStream(true)
             .start()
-
-        val outputBuffer = StringBuffer()
-        val outputReaderThread = Thread {
-            runCatching {
-                BufferedReader(InputStreamReader(process.inputStream, Charsets.UTF_8)).use { reader ->
-                    var line = reader.readLine()
-                    while (line != null) {
-                        if (outputBuffer.isNotEmpty()) outputBuffer.append('\n')
-                        outputBuffer.append(line)
-                        line = reader.readLine()
-                    }
-                }
-            }
-        }.apply {
-            isDaemon = true
-            start()
-        }
+        val (outputBuffer, readerThread) = startOutputCollector(process)
 
         try {
             // Read directly from FileDescriptor without AutoCloseInputStream so outer apkFd.use owns closing once
@@ -153,16 +108,52 @@ class ShizukuInstallUserService : IShizukuInstallService.Stub() {
             }
         } catch (ioe: Exception) {
             process.destroy()
-            outputReaderThread.join(1_000)
+            readerThread.join(1_000)
             return "ERR:-1:写入安装流失败：${ioe.message} $outputBuffer"
         }
 
-        val finished = process.waitFor(INSTALL_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+        return awaitAndParseProcessOutput(
+            process = process,
+            outputBuffer = outputBuffer,
+            readerThread = readerThread,
+            timeoutSeconds = INSTALL_TIMEOUT_SECONDS,
+            timeoutMessage = "静默安装超时",
+        )
+    }
+
+    private fun startOutputCollector(process: Process): Pair<StringBuffer, Thread> {
+        val outputBuffer = StringBuffer()
+        val readerThread = Thread {
+            runCatching {
+                BufferedReader(InputStreamReader(process.inputStream, Charsets.UTF_8)).use { reader ->
+                    var line = reader.readLine()
+                    while (line != null) {
+                        if (outputBuffer.isNotEmpty()) outputBuffer.append('\n')
+                        outputBuffer.append(line)
+                        line = reader.readLine()
+                    }
+                }
+            }
+        }.apply {
+            isDaemon = true
+            start()
+        }
+        return outputBuffer to readerThread
+    }
+
+    private fun awaitAndParseProcessOutput(
+        process: Process,
+        outputBuffer: StringBuffer,
+        readerThread: Thread,
+        timeoutSeconds: Long,
+        timeoutMessage: String,
+    ): String {
+        val finished = process.waitFor(timeoutSeconds, TimeUnit.SECONDS)
         if (!finished) {
             process.destroyForcibly()
-            return "ERR:-2:静默安装超时"
+            return "ERR:-2:$timeoutMessage"
         }
-        outputReaderThread.join(2_000)
+        readerThread.join(2_000)
 
         val exitCode = process.exitValue()
         val output = outputBuffer.toString().trim()

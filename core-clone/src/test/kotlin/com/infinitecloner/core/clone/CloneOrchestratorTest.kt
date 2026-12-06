@@ -1243,6 +1243,45 @@ class CloneOrchestratorTest {
             com.infinitecloner.core.runtime.DeviceIdentifierDecision.SpoofString(reset2.virtualDeviceProfile!!.androidId),
             com.infinitecloner.core.runtime.StubRuntime.resolveSettingsCall("settings", "GET_secure", "android_id", nextBoot.virtualDeviceProfile),
         )
+
+        // 3. Pending non-Shizuku reset survives a follow-up remark update before next launch (resetGeneration preserved)
+        val postResetDataFile = File(slot2PrivateDir, "post_reset_login.dat").apply { writeText("before-second-reset") }
+        val secondReset = fallbackOrchestrator.resetCloneDevice(slot2.clonePackageName)
+        assertTrue(secondReset.succeeded)
+        val remarkBeforeBoot = fallbackOrchestrator.updateCloneRemark(slot2.clonePackageName, "重置后新备注")
+        assertTrue(remarkBeforeBoot.succeeded)
+        assertEquals(secondReset.virtualDeviceProfile, remarkBeforeBoot.virtualDeviceProfile)
+
+        val remarkBeforeBootSeedJson = ZipFile(remarkBeforeBoot.apkFile!!).use { zip ->
+            zip.getInputStream(zip.getEntry("assets/ic_clone_seed.json")).bufferedReader(Charsets.UTF_8).readText()
+        }
+        val bootAfterResetAndRemark = com.infinitecloner.core.runtime.StubRuntime.bootstrap(
+            seedJson = remarkBeforeBootSeedJson,
+            privateStorageDir = slot2PrivateDir,
+        ) { sourceRuntimeInfo } as com.infinitecloner.core.runtime.BootstrapDecision.LaunchSourceApp
+        assertTrue("Deferred self-wipe must survive a remark edit before launch", bootAfterResetAndRemark.performedSelfWipe)
+        assertFalse("Old data must still be wiped after reset + remark overlay", postResetDataFile.exists())
+        assertEquals(secondReset.virtualDeviceProfile, bootAfterResetAndRemark.virtualDeviceProfile)
+
+        // 4. Non-Shizuku remark update & device reset fail fast once when unknown-sources permission is missing
+        val noPermGateway = FakeClonePlatformGateway(
+            apps = gateway.listInstalledApps(),
+            allowSystemInstalls = false,
+        )
+        val noPermOrchestrator = CloneOrchestrator(
+            platformGateway = noPermGateway,
+            storageDir = storageDir,
+            stubTemplateApkProvider = { stubFixture },
+        )
+        val blockedRemark = noPermOrchestrator.updateCloneRemark(slot1.clonePackageName, "无权限备注")
+        assertFalse(blockedRemark.succeeded)
+        assertEquals(1, noPermGateway.openSettingsCallCount)
+        assertTrue(noPermGateway.installRequests.isEmpty())
+
+        val blockedReset = noPermOrchestrator.resetCloneDevice(slot1.clonePackageName)
+        assertFalse(blockedReset.succeeded)
+        assertEquals(2, noPermGateway.openSettingsCallCount)
+        assertTrue(noPermGateway.installRequests.isEmpty())
     }
 
     @Test
@@ -1298,7 +1337,7 @@ class CloneOrchestratorTest {
         // 1. Single uninstall via Shizuku silent mode removes only ul1 & cleans up cached APK
         val singleResult = shizukuOrchestrator.uninstallClone(ul1.clonePackageName)
         assertTrue(singleResult.succeeded)
-        assertEquals(InstallMode.SHIZUKU_SILENT, singleResult.installMode)
+        assertEquals(InstallMode.SHIZUKU_SILENT, singleResult.executionMode)
         assertEquals(1, singleResult.slotNumber)
         assertEquals(listOf(ul1.clonePackageName), shizuku.silentUninstallRequests)
         assertTrue(gateway.uninstallRequests.isEmpty())
@@ -1314,8 +1353,8 @@ class CloneOrchestratorTest {
         assertEquals(2, ulGroupUninstall.totalCount)
         assertEquals(2, ulGroupUninstall.succeededCount)
         assertEquals(0, ulGroupUninstall.failedCount)
-        assertEquals(InstallMode.SHIZUKU_SILENT, ulGroupUninstall.installModeUsed)
-        assertFalse(ulGroupUninstall.fellBackToSystemInstaller)
+        assertEquals(InstallMode.SHIZUKU_SILENT, ulGroupUninstall.executionModeUsed)
+        assertFalse(ulGroupUninstall.fellBackToSystemUninstaller)
         assertEquals(listOf(ul2.clonePackageName, ul3.clonePackageName), ulGroupUninstall.items.map { it.clonePackageName })
         assertTrue(progressEvents.any { it.operation == BatchLifecycleOperation.UNINSTALL && it.stage == BatchLifecycleStage.COMPLETED_ITEM })
         assertEquals(listOf("mark.via"), shizukuOrchestrator.listInstalledCloneGroups().map { it.sourcePackageName })
@@ -1348,10 +1387,10 @@ class CloneOrchestratorTest {
         val viaBatchUninstall = midDropOrchestrator.uninstallClonesForSource("mark.via")
         assertEquals(2, viaBatchUninstall.totalCount)
         assertEquals(2, viaBatchUninstall.succeededCount)
-        assertEquals(InstallMode.SHIZUKU_SILENT, viaBatchUninstall.items[0].installMode)
-        assertEquals(InstallMode.SYSTEM_INSTALLER, viaBatchUninstall.items[1].installMode)
-        assertEquals(InstallMode.SYSTEM_INSTALLER, viaBatchUninstall.installModeUsed)
-        assertTrue(viaBatchUninstall.fellBackToSystemInstaller)
+        assertEquals(InstallMode.SHIZUKU_SILENT, viaBatchUninstall.items[0].executionMode)
+        assertEquals(InstallMode.SYSTEM_INSTALLER, viaBatchUninstall.items[1].executionMode)
+        assertEquals(InstallMode.SYSTEM_INSTALLER, viaBatchUninstall.executionModeUsed)
+        assertTrue(viaBatchUninstall.fellBackToSystemUninstaller)
         assertEquals(listOf(via2.clonePackageName), gateway.uninstallRequests)
         assertTrue(midDropOrchestrator.listInstalledCloneGroups().isEmpty())
 
@@ -1365,7 +1404,7 @@ class CloneOrchestratorTest {
         )
         val fallbackSingle = fallbackOrchestrator.uninstallClone(via3.clonePackageName)
         assertTrue(fallbackSingle.succeeded)
-        assertEquals(InstallMode.SYSTEM_INSTALLER, fallbackSingle.installMode)
+        assertEquals(InstallMode.SYSTEM_INSTALLER, fallbackSingle.executionMode)
         assertTrue(via3.clonePackageName in gateway.uninstallRequests)
     }
 

@@ -13,16 +13,20 @@ import com.infinitecloner.core.clone.CloneVersionSyncStatus
 import com.infinitecloner.core.clone.InstalledCloneGroup
 import com.infinitecloner.core.clone.InstalledCloneInfo
 
+internal interface CloneGroupActions {
+    fun onAddClone(group: InstalledCloneGroup)
+    fun onUpgradeGroup(group: InstalledCloneGroup)
+    fun onUninstallGroup(group: InstalledCloneGroup)
+    fun onLaunchClone(clone: InstalledCloneInfo)
+    fun onOpenKeepAlive(clone: InstalledCloneInfo)
+    fun onEditRemark(clone: InstalledCloneInfo)
+    fun onResetDevice(clone: InstalledCloneInfo)
+    fun onUninstallClone(clone: InstalledCloneInfo)
+}
+
 internal class InstalledCloneGroupAdapter(
     private val packageManager: PackageManager,
-    private val onAddCloneClick: (InstalledCloneGroup) -> Unit,
-    private val onUpgradeGroupClick: (InstalledCloneGroup) -> Unit,
-    private val onUninstallGroupClick: (InstalledCloneGroup) -> Unit,
-    private val onLaunchCloneClick: (InstalledCloneInfo) -> Unit,
-    private val onKeepAliveClick: (InstalledCloneInfo) -> Unit,
-    private val onEditRemarkClick: (InstalledCloneInfo) -> Unit,
-    private val onResetDeviceClick: (InstalledCloneInfo) -> Unit,
-    private val onUninstallSingleClick: (InstalledCloneInfo) -> Unit,
+    private val actions: CloneGroupActions,
 ) : RecyclerView.Adapter<InstalledCloneGroupAdapter.GroupViewHolder>() {
 
     private var groups: List<InstalledCloneGroup> = emptyList()
@@ -60,10 +64,10 @@ internal class InstalledCloneGroupAdapter(
         holder.ivSourceIcon.setImageDrawable(sourceIcon)
 
         holder.btnAddClone.isEnabled = !busy && group.isSourceInstalled
-        holder.btnAddClone.setOnClickListener { onAddCloneClick(group) }
+        holder.btnAddClone.setOnClickListener { actions.onAddClone(group) }
 
         holder.btnUninstallAll.isEnabled = !busy && group.clones.isNotEmpty()
-        holder.btnUninstallAll.setOnClickListener { onUninstallGroupClick(group) }
+        holder.btnUninstallAll.setOnClickListener { actions.onUninstallGroup(group) }
 
         if (!group.isSourceInstalled) {
             holder.tvSourceMissing.visibility = View.VISIBLE
@@ -87,7 +91,7 @@ internal class InstalledCloneGroupAdapter(
                 holder.tvUpgradeHint.text =
                     "版本待同步：正版已更新至 v${group.sourceVersionName.orEmpty()}（$reason），建议一键无损覆盖升级 ${group.clones.size} 个分身"
                 holder.btnOverlayUpgrade.isEnabled = !busy
-                holder.btnOverlayUpgrade.setOnClickListener { onUpgradeGroupClick(group) }
+                holder.btnOverlayUpgrade.setOnClickListener { actions.onUpgradeGroup(group) }
             } else if (group.hasVersionUpdate) {
                 holder.layoutUpgradeBanner.visibility = View.VISIBLE
                 holder.layoutUpgradeBanner.setBackgroundColor(0xFFEFF6FF.toInt())
@@ -95,7 +99,7 @@ internal class InstalledCloneGroupAdapter(
                 holder.tvUpgradeHint.text =
                     "正版已更新至 v${group.sourceVersionName.orEmpty()}（常规更新自动热加载，也可一键同步壳版本）"
                 holder.btnOverlayUpgrade.isEnabled = !busy
-                holder.btnOverlayUpgrade.setOnClickListener { onUpgradeGroupClick(group) }
+                holder.btnOverlayUpgrade.setOnClickListener { actions.onUpgradeGroup(group) }
             } else {
                 holder.layoutUpgradeBanner.visibility = View.GONE
             }
@@ -161,19 +165,19 @@ internal class InstalledCloneGroupAdapter(
         }
 
         btnLaunch.isEnabled = !busy
-        btnLaunch.setOnClickListener { onLaunchCloneClick(clone) }
+        btnLaunch.setOnClickListener { actions.onLaunchClone(clone) }
 
         btnKeepAlive.isEnabled = !busy
-        btnKeepAlive.setOnClickListener { onKeepAliveClick(clone) }
+        btnKeepAlive.setOnClickListener { actions.onOpenKeepAlive(clone) }
 
         btnRemark.isEnabled = !busy && isSourceInstalled
-        btnRemark.setOnClickListener { onEditRemarkClick(clone) }
+        btnRemark.setOnClickListener { actions.onEditRemark(clone) }
 
         btnReset.isEnabled = !busy && isSourceInstalled
-        btnReset.setOnClickListener { onResetDeviceClick(clone) }
+        btnReset.setOnClickListener { actions.onResetDevice(clone) }
 
         btnUninstall.isEnabled = !busy
-        btnUninstall.setOnClickListener { onUninstallSingleClick(clone) }
+        btnUninstall.setOnClickListener { actions.onUninstallClone(clone) }
 
         divider.visibility = if (isLast) View.GONE else View.VISIBLE
     }

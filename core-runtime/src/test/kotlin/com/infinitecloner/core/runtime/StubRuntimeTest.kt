@@ -533,6 +533,41 @@ class StubRuntimeTest {
         assertFalse("Subsequent boot after reset must NOT wipe again", postResetBoot.performedSelfWipe)
         assertTrue("New login session after reset must persist", postResetLoginFile.isFile)
         assertEquals(resetProfile, postResetBoot.virtualDeviceProfile)
+
+        // 4. Pending resetGeneration survives a follow-up remark/upgrade overlay before next launch,
+        //    and also wipes even if ic_clone_state.json was missing/corrupted
+        val pendingResetProfile = StubRuntime.generateVirtualDeviceProfile()
+        val remarkAfterResetSeedJson = CloneSeedCodec.encode(
+            upgradedSeed1.copy(
+                seedVersion = 5,
+                cloneDisplayName = "重置后改备注",
+                customRemark = "重置后改备注",
+                virtualDeviceProfile = pendingResetProfile,
+                wipeDataOnApply = false,
+                resetGeneration = 2,
+            ),
+        )
+        val remarkAfterResetBoot = StubRuntime.bootstrap(
+            seedJson = remarkAfterResetSeedJson,
+            privateStorageDir = slot1FilesDir,
+            sourceAppProbe = { sourceInfoV2 },
+            additionalDataDirsToWipe = listOf(slot1PrefsDir, slot1DbDir, slot1ExtDir),
+        ) as BootstrapDecision.LaunchSourceApp
+        assertTrue("Pending resetGeneration must still trigger self-wipe after a follow-up remark overlay", remarkAfterResetBoot.performedSelfWipe)
+        assertFalse("Old post-reset session must be wiped when resetGeneration increases", postResetLoginFile.exists())
+        assertEquals(pendingResetProfile, remarkAfterResetBoot.virtualDeviceProfile)
+
+        // Missing/corrupted ic_clone_state.json with wipeDataOnApply=true still wipes residual data dirs
+        val corruptPrefsFile = File(slot1PrefsDir, "residual.xml").apply { writeText("stale") }
+        File(slot1FilesDir, "ic_clone_state.json").writeText("{corrupt")
+        val corruptStateBoot = StubRuntime.bootstrap(
+            seedJson = resetSeedJson,
+            privateStorageDir = slot1FilesDir,
+            sourceAppProbe = { sourceInfoV2 },
+            additionalDataDirsToWipe = listOf(slot1PrefsDir),
+        ) as BootstrapDecision.LaunchSourceApp
+        assertTrue("Corrupt state file with reset seed must still self-wipe residual dirs", corruptStateBoot.performedSelfWipe)
+        assertFalse("Residual shared_prefs must be wiped when state file is corrupt", corruptPrefsFile.exists())
     }
 
     @Test

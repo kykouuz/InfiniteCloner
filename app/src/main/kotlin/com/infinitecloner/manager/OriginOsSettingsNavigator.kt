@@ -21,81 +21,62 @@ internal object OriginOsSettingsNavigator {
     }
 
     /**
-     * Opens the exact independent clone package's Android App Details screen, which on
-     * vivo OriginOS 5 & Android 15 directly hosts「耗电 → 允许后台高耗电」「权限 → 自启动/相机/定位」and「通知管理」.
+     * Opens the exact independent clone package's keep-alive / permissions settings screen.
+     * On vivo OriginOS 5, tries the per-package app battery settings intent if exported by the ROM,
+     * then opens the package's Android App Details screen (which directly hosts「耗电 → 允许后台高耗电」
+     * and「权限 → 自启动/相机/定位」for that specific clone).
      */
     fun openCloneKeepAliveSettings(context: Context, clonePackageName: String): Boolean {
-        val detailsIntent = buildAppDetailsIntent(context, clonePackageName)
-        if (tryStartActivity(context, detailsIntent)) {
-            return true
+        val perAppBatteryIntent = Intent(
+            "android.settings.APP_BATTERY_SETTINGS",
+            Uri.parse("package:$clonePackageName"),
+        )
+        if (isExportedAndResolvable(context.packageManager, perAppBatteryIntent)) {
+            if (context !is Activity) {
+                perAppBatteryIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            if (tryStartActivity(context, perAppBatteryIntent)) {
+                return true
+            }
         }
-        return openOriginOsPowerSettings(context, clonePackageName)
+        return tryStartActivity(context, buildAppDetailsIntent(context, clonePackageName))
     }
 
     /**
-     * Attempts to launch vivo OriginOS / iQOO dedicated background high-power management
-     * or autostart management activities when exported by the firmware, gracefully falling
-     * back to the clone's per-package system settings page.
+     * Launches vivo OriginOS / iQOO dedicated background high-power management or autostart
+     * settings when exported by the firmware. Exposed directly in the manager UI on vivo devices.
      */
-    fun openOriginOsPowerSettings(context: Context, clonePackageName: String? = null): Boolean {
-        if (isVivoOriginOsDevice()) {
-            val candidates = buildList {
-                if (!clonePackageName.isNullOrBlank()) {
-                    add(
-                        Intent().apply {
-                            component = ComponentName(
-                                "com.vivo.permissionmanager",
-                                "com.vivo.permissionmanager.activity.SoftPermissionDetailActivity",
-                            )
-                            putExtra("packagename", clonePackageName)
-                            putExtra("package", clonePackageName)
-                        },
-                    )
+    fun openOriginOsPowerSettings(context: Context): Boolean {
+        if (!isVivoOriginOsDevice()) return false
+        val candidates = listOf(
+            Intent().apply {
+                component = ComponentName(
+                    "com.vivo.abe",
+                    "com.vivo.applicationbehaviorengine.ui.ExcessivePowerManagerActivity",
+                )
+            },
+            Intent().apply {
+                component = ComponentName(
+                    "com.iqoo.powersaving",
+                    "com.iqoo.powersaving.PowerSavingManagerActivity",
+                )
+            },
+            Intent().apply {
+                component = ComponentName(
+                    "com.iqoo.secure",
+                    "com.iqoo.secure.ui.phoneoptimize.BgStartUpManager",
+                )
+            },
+        )
+        for (candidate in candidates) {
+            if (isExportedAndResolvable(context.packageManager, candidate)) {
+                if (context !is Activity) {
+                    candidate.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
-                add(
-                    Intent().apply {
-                        component = ComponentName(
-                            "com.vivo.abe",
-                            "com.vivo.applicationbehaviorengine.ui.ExcessivePowerManagerActivity",
-                        )
-                        if (!clonePackageName.isNullOrBlank()) {
-                            putExtra("packagename", clonePackageName)
-                            putExtra("package", clonePackageName)
-                        }
-                    },
-                )
-                add(
-                    Intent().apply {
-                        component = ComponentName(
-                            "com.iqoo.powersaving",
-                            "com.iqoo.powersaving.PowerSavingManagerActivity",
-                        )
-                    },
-                )
-                add(
-                    Intent().apply {
-                        component = ComponentName(
-                            "com.iqoo.secure",
-                            "com.iqoo.secure.ui.phoneoptimize.BgStartUpManager",
-                        )
-                    },
-                )
-            }
-
-            for (candidate in candidates) {
-                if (isExportedAndResolvable(context.packageManager, candidate)) {
-                    if (context !is Activity) {
-                        candidate.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    }
-                    if (tryStartActivity(context, candidate)) {
-                        return true
-                    }
+                if (tryStartActivity(context, candidate)) {
+                    return true
                 }
             }
-        }
-
-        if (!clonePackageName.isNullOrBlank()) {
-            return tryStartActivity(context, buildAppDetailsIntent(context, clonePackageName))
         }
         return false
     }

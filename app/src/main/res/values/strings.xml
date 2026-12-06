@@ -12,6 +12,7 @@
     <string name="source_notice">使用边界说明：请始终保留官方正版源应用不卸载；常规应用分身内请使用学号、手机号验证码或账号密码登录（不支持拉起主微信/QQ 快捷授权或跨应用跳转支付）；各分身实例独立运行，关闭管理器不影响使用。</string>
     <string name="create_clone_batch">批量创建</string>
     <string name="shizuku_authorize_button">立即授权</string>
+    <string name="originos_power_button">OriginOS 耗电</string>
     <string name="batch_dialog_guidance">能力边界与登录指引：\n• 必须保留手机中的官方正版源应用，升级正版即可同步升级所有分身。\n• 分身内请使用学号、手机号验证码或账号密码登录，暂不支持拉起主微信/QQ 快捷登录或跳转支付。\n• 每个分身实例自动绑定独立虚拟设备档案，并在桌面图标叠加分身槽位角标。</string>
     <string name="batch_count_label">创建数量（任意正整数，无数量上限）</string>
     <string name="batch_count_hint">请输入正整数，如 1、5、10</string>

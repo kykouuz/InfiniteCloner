@@ -37,6 +37,7 @@ object CloneSeedCodec {
             virtualDeviceProfile = profile,
             customRemark = fields["customRemark"]?.takeIf { it.isNotBlank() },
             wipeDataOnApply = fields["wipeDataOnApply"]?.equals("true", ignoreCase = true) == true,
+            resetGeneration = fields["resetGeneration"]?.toIntOrNull() ?: 0,
         )
     }
 
@@ -62,6 +63,9 @@ object CloneSeedCodec {
         }
         if (seed.wipeDataOnApply) {
             append(",\"wipeDataOnApply\":true")
+        }
+        if (seed.resetGeneration > 0) {
+            append(",\"resetGeneration\":").append(seed.resetGeneration)
         }
         append('}')
     }

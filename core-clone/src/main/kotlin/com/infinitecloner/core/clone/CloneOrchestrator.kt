@@ -28,8 +28,23 @@ class CloneOrchestrator(
             InstallMode.SYSTEM_INSTALLER
         }
 
-    fun listSourceApps(query: String = ""): List<SourceAppCatalogItem> {
+    fun loadWorkspaceSnapshot(): ManagerWorkspaceSnapshot {
         val allInstalled = platformGateway.listInstalledApps()
+        return ManagerWorkspaceSnapshot(
+            signingCertificateSha256 = signingCertificateSha256(),
+            cloneGroups = buildInstalledCloneGroups(allInstalled, query = ""),
+            sourceApps = buildSourceAppsCatalog(allInstalled, query = ""),
+        )
+    }
+
+    fun listSourceApps(query: String = ""): List<SourceAppCatalogItem> {
+        return buildSourceAppsCatalog(platformGateway.listInstalledApps(), query)
+    }
+
+    private fun buildSourceAppsCatalog(
+        allInstalled: List<InstalledSourceApp>,
+        query: String,
+    ): List<SourceAppCatalogItem> {
         val installedPackageNames = allInstalled.map { it.packageName }
         val normalizedQuery = query.trim().lowercase()
 
@@ -71,7 +86,13 @@ class CloneOrchestrator(
     }
 
     fun listInstalledCloneGroups(query: String = ""): List<InstalledCloneGroup> {
-        val allInstalled = platformGateway.listInstalledApps()
+        return buildInstalledCloneGroups(platformGateway.listInstalledApps(), query)
+    }
+
+    private fun buildInstalledCloneGroups(
+        allInstalled: List<InstalledSourceApp>,
+        query: String,
+    ): List<InstalledCloneGroup> {
         val sourceAppsByPkg = allInstalled
             .filterNot { it.isSystemApp }
             .filterNot { isInfiniteClonerPackage(it.packageName) }
@@ -176,6 +197,27 @@ class CloneOrchestrator(
         )
         val nextSeedVersion = existingSeed.seedVersion + 1
         val preservedProfile = existingSeed.virtualDeviceProfile
+
+        if (currentInstallMode() == InstallMode.SYSTEM_INSTALLER && !platformGateway.canRequestSystemInstalls()) {
+            platformGateway.openInstallPermissionSettings()
+            return CloneOperationResult(
+                sourcePackageName = sourceApp.packageName,
+                clonePackageName = existingSeed.clonePackageName,
+                slotNumber = existingSeed.slotNumber,
+                displayName = updatedDisplayName,
+                remark = normalizedRemark,
+                apkFile = null,
+                signingCertificateSha256 = null,
+                virtualDeviceProfile = preservedProfile,
+                previousVirtualDeviceProfile = preservedProfile,
+                seedVersion = existingSeed.seedVersion,
+                installMode = InstallMode.SYSTEM_INSTALLER,
+                succeeded = false,
+                dataClearMode = DataClearMode.NONE,
+                errorMessage = MISSING_INSTALL_PERMISSION_ERROR,
+            )
+        }
+
         val sourceIconPng = platformGateway.loadAppIconPng(sourceApp.packageName)
 
         val artifact = buildSignedCloneArtifact(
@@ -188,6 +230,7 @@ class CloneOrchestrator(
             virtualDeviceProfileOverride = preservedProfile,
             preserveNullProfileIfLegacy = preservedProfile == null,
             wipeDataOnApply = false,
+            resetGeneration = existingSeed.resetGeneration,
         )
         val outcome = dispatchInstall(artifact.apkFile, artifact.clonePackageName)
         return CloneOperationResult(
@@ -224,6 +267,26 @@ class CloneOrchestrator(
             )
         }
         val previousProfile = existingSeed.virtualDeviceProfile
+        if (currentInstallMode() == InstallMode.SYSTEM_INSTALLER && !platformGateway.canRequestSystemInstalls()) {
+            platformGateway.openInstallPermissionSettings()
+            return CloneOperationResult(
+                sourcePackageName = sourceApp.packageName,
+                clonePackageName = existingSeed.clonePackageName,
+                slotNumber = existingSeed.slotNumber,
+                displayName = displayName,
+                remark = preservedRemark,
+                apkFile = null,
+                signingCertificateSha256 = null,
+                virtualDeviceProfile = previousProfile,
+                previousVirtualDeviceProfile = previousProfile,
+                seedVersion = existingSeed.seedVersion,
+                installMode = InstallMode.SYSTEM_INSTALLER,
+                succeeded = false,
+                dataClearMode = DataClearMode.NONE,
+                errorMessage = MISSING_INSTALL_PERMISSION_ERROR,
+            )
+        }
+
         var freshProfile = StubRuntime.generateVirtualDeviceProfile()
         var attempts = 0
         while (
@@ -236,6 +299,7 @@ class CloneOrchestrator(
         }
 
         val nextSeedVersion = existingSeed.seedVersion + 1
+        val nextResetGeneration = existingSeed.resetGeneration + 1
         val sourceIconPng = platformGateway.loadAppIconPng(sourceApp.packageName)
 
         val artifact = buildSignedCloneArtifact(
@@ -247,6 +311,7 @@ class CloneOrchestrator(
             seedVersion = nextSeedVersion,
             virtualDeviceProfileOverride = freshProfile,
             wipeDataOnApply = true,
+            resetGeneration = nextResetGeneration,
         )
 
         val installOutcome = dispatchInstall(artifact.apkFile, artifact.clonePackageName)
@@ -351,6 +416,7 @@ class CloneOrchestrator(
 
         val sourceIconPng = platformGateway.loadAppIconPng(sourceApp.packageName)
         val results = ArrayList<CloneOperationResult>(targetClones.size)
+        var openedInstallSettingsInBatch = false
 
         for ((index, entry) in targetClones.withIndex()) {
             val (installedClone, seed) = entry
@@ -394,6 +460,7 @@ class CloneOrchestrator(
                     virtualDeviceProfileOverride = seed.virtualDeviceProfile,
                     preserveNullProfileIfLegacy = seed.virtualDeviceProfile == null,
                     wipeDataOnApply = false,
+                    resetGeneration = seed.resetGeneration,
                 )
             }
 
@@ -433,7 +500,12 @@ class CloneOrchestrator(
             }
 
             val artifact = buildResult.getOrThrow()
-            val outcome = dispatchInstall(artifact.apkFile, artifact.clonePackageName)
+            val outcome = dispatchInstallWithPermissionGuard(
+                apkFile = artifact.apkFile,
+                clonePackageName = artifact.clonePackageName,
+                onPermissionSettingsOpened = { openedInstallSettingsInBatch = true },
+                alreadyOpenedPermissionSettings = openedInstallSettingsInBatch,
+            )
             val opResult = CloneOperationResult(
                 sourcePackageName = sourceApp.packageName,
                 clonePackageName = artifact.clonePackageName,
@@ -471,19 +543,13 @@ class CloneOrchestrator(
             )
         }
 
-        val usedSystemInstaller = results.any { it.installMode == InstallMode.SYSTEM_INSTALLER }
-        val usedShizukuSilent = results.any { it.installMode == InstallMode.SHIZUKU_SILENT }
-        val resolvedMode = when {
-            usedSystemInstaller -> InstallMode.SYSTEM_INSTALLER
-            usedShizukuSilent -> InstallMode.SHIZUKU_SILENT
-            else -> initialMode
-        }
+        val (resolvedMode, fellBack) = resolveBatchExecutionMode(initialMode, results.map { it.installMode })
         return BatchUpgradeResult(
             sourcePackageName = sourceApp.packageName,
             totalCount = targetClones.size,
             items = results,
             installModeUsed = resolvedMode,
-            fellBackToSystemInstaller = initialMode == InstallMode.SHIZUKU_SILENT && usedSystemInstaller,
+            fellBackToSystemInstaller = fellBack,
         )
     }
 
@@ -507,7 +573,7 @@ class CloneOrchestrator(
             clonePackageName = clonePackageName,
             slotNumber = slotNumber,
             displayName = displayName,
-            installMode = outcome.mode,
+            executionMode = outcome.mode,
             succeeded = outcome.succeeded,
             errorMessage = if (outcome.succeeded) null else outcome.message,
         )
@@ -526,8 +592,8 @@ class CloneOrchestrator(
                 sourcePackageName = sourcePackageName,
                 totalCount = 0,
                 items = emptyList(),
-                installModeUsed = initialMode,
-                fellBackToSystemInstaller = false,
+                executionModeUsed = initialMode,
+                fellBackToSystemUninstaller = false,
             )
         }
 
@@ -566,7 +632,7 @@ class CloneOrchestrator(
                 clonePackageName = installedClone.packageName,
                 slotNumber = seed.slotNumber,
                 displayName = displayName,
-                installMode = outcome.mode,
+                executionMode = outcome.mode,
                 succeeded = outcome.succeeded,
                 errorMessage = if (outcome.succeeded) null else outcome.message,
             )
@@ -591,19 +657,13 @@ class CloneOrchestrator(
             )
         }
 
-        val usedSystemUninstaller = results.any { it.installMode == InstallMode.SYSTEM_INSTALLER }
-        val usedShizukuSilent = results.any { it.installMode == InstallMode.SHIZUKU_SILENT }
-        val resolvedMode = when {
-            usedSystemUninstaller -> InstallMode.SYSTEM_INSTALLER
-            usedShizukuSilent -> InstallMode.SHIZUKU_SILENT
-            else -> initialMode
-        }
+        val (resolvedMode, fellBack) = resolveBatchExecutionMode(initialMode, results.map { it.executionMode })
         return BatchUninstallResult(
             sourcePackageName = sourcePackageName,
             totalCount = targetClones.size,
             items = results,
-            installModeUsed = resolvedMode,
-            fellBackToSystemInstaller = initialMode == InstallMode.SHIZUKU_SILENT && usedSystemUninstaller,
+            executionModeUsed = resolvedMode,
+            fellBackToSystemUninstaller = fellBack,
         )
     }
 
@@ -693,6 +753,7 @@ class CloneOrchestrator(
         val sourceIconPng = platformGateway.loadAppIconPng(sourceApp.packageName)
         val sharedRemark = request.remark?.trim()?.takeIf { it.isNotEmpty() }
         val items = ArrayList<BatchCloneItemResult>(allocatedSlots.size)
+        var openedInstallSettingsInBatch = false
 
         for ((index, slotNumber) in allocatedSlots.withIndex()) {
             val oneBasedIndex = index + 1
@@ -771,7 +832,12 @@ class CloneOrchestrator(
                 ),
             )
 
-            val outcome = dispatchInstall(artifact.apkFile, artifact.clonePackageName)
+            val outcome = dispatchInstallWithPermissionGuard(
+                apkFile = artifact.apkFile,
+                clonePackageName = artifact.clonePackageName,
+                onPermissionSettingsOpened = { openedInstallSettingsInBatch = true },
+                alreadyOpenedPermissionSettings = openedInstallSettingsInBatch,
+            )
             val creationResult = CloneCreationResult(
                 sourcePackageName = sourceApp.packageName,
                 clonePackageName = artifact.clonePackageName,
@@ -813,14 +879,7 @@ class CloneOrchestrator(
             )
         }
 
-        val usedSystemInstaller = items.any { it.installMode == InstallMode.SYSTEM_INSTALLER }
-        val usedShizukuSilent = items.any { it.installMode == InstallMode.SHIZUKU_SILENT }
-        val resolvedBatchMode = when {
-            usedSystemInstaller -> InstallMode.SYSTEM_INSTALLER
-            usedShizukuSilent -> InstallMode.SHIZUKU_SILENT
-            else -> initialMode
-        }
-        val fellBackMidQueue = initialMode == InstallMode.SHIZUKU_SILENT && usedSystemInstaller
+        val (resolvedBatchMode, fellBackMidQueue) = resolveBatchExecutionMode(initialMode, items.map { it.installMode })
 
         return BatchCloneResult(
             sourcePackageName = sourceApp.packageName,
@@ -887,6 +946,7 @@ class CloneOrchestrator(
         virtualDeviceProfileOverride: VirtualDeviceProfile? = null,
         preserveNullProfileIfLegacy: Boolean = false,
         wipeDataOnApply: Boolean = false,
+        resetGeneration: Int = 0,
     ): BuiltCloneArtifact {
         val clonePackageName = buildClonePackageName(sourceApp.packageName, slotNumber)
         val signingMaterial = signingKeyStore.getOrCreate()
@@ -916,6 +976,7 @@ class CloneOrchestrator(
                 virtualDeviceProfile = virtualDeviceProfile,
                 customRemark = customRemark,
                 wipeDataOnApply = wipeDataOnApply,
+                resetGeneration = resetGeneration,
             ),
         )
 
@@ -944,44 +1005,85 @@ class CloneOrchestrator(
     }
 
     private fun dispatchInstall(apkFile: File, clonePackageName: String): InstallOutcome {
-        val shizuku = privilegedInstaller
-        if (shizuku != null && shizuku.status() == ShizukuStatus.READY) {
-            val silentAttempt = runCatching {
-                shizuku.installSilently(apkFile, clonePackageName)
-            }
-            val outcome = silentAttempt.getOrNull()
-            if (outcome != null && !outcome.requiresFallback) {
-                return outcome.copy(mode = InstallMode.SHIZUKU_SILENT)
-            }
-            // Shizuku dropped or lost authorization mid-queue -> smoothly fall back without error
-        }
+        return dispatchInstallWithPermissionGuard(
+            apkFile = apkFile,
+            clonePackageName = clonePackageName,
+            alreadyOpenedPermissionSettings = false,
+            onPermissionSettingsOpened = {},
+        )
+    }
 
-        val dispatched = platformGateway.requestInstallApk(apkFile, clonePackageName)
-        return InstallOutcome(
-            succeeded = dispatched,
-            mode = InstallMode.SYSTEM_INSTALLER,
-            message = if (dispatched) null else "系统安装器未完成安装或缺少未知应用安装权限",
+    private fun dispatchInstallWithPermissionGuard(
+        apkFile: File,
+        clonePackageName: String,
+        alreadyOpenedPermissionSettings: Boolean,
+        onPermissionSettingsOpened: () -> Unit,
+    ): InstallOutcome {
+        return dispatchPrivilegedOrFallback(
+            silentAction = { it.installSilently(apkFile, clonePackageName) },
+            fallbackAction = {
+                if (!platformGateway.canRequestSystemInstalls()) {
+                    if (!alreadyOpenedPermissionSettings) {
+                        platformGateway.openInstallPermissionSettings()
+                        onPermissionSettingsOpened()
+                    }
+                    InstallOutcome(
+                        succeeded = false,
+                        mode = InstallMode.SYSTEM_INSTALLER,
+                        message = MISSING_INSTALL_PERMISSION_ERROR,
+                    )
+                } else {
+                    val dispatched = platformGateway.requestInstallApk(apkFile, clonePackageName)
+                    InstallOutcome(
+                        succeeded = dispatched,
+                        mode = InstallMode.SYSTEM_INSTALLER,
+                        message = if (dispatched) null else "系统安装器未完成安装或缺少未知应用安装权限",
+                    )
+                }
+            },
         )
     }
 
     private fun dispatchUninstall(clonePackageName: String): InstallOutcome {
+        return dispatchPrivilegedOrFallback(
+            silentAction = { it.uninstallSilently(clonePackageName) },
+            fallbackAction = {
+                val dispatched = platformGateway.requestUninstallPackage(clonePackageName)
+                InstallOutcome(
+                    succeeded = dispatched,
+                    mode = InstallMode.SYSTEM_INSTALLER,
+                    message = if (dispatched) null else "系统卸载器未完成卸载或用户取消操作",
+                )
+            },
+        )
+    }
+
+    private inline fun dispatchPrivilegedOrFallback(
+        silentAction: (PrivilegedApkInstaller) -> InstallOutcome,
+        fallbackAction: () -> InstallOutcome,
+    ): InstallOutcome {
         val shizuku = privilegedInstaller
         if (shizuku != null && shizuku.status() == ShizukuStatus.READY) {
-            val silentAttempt = runCatching {
-                shizuku.uninstallSilently(clonePackageName)
-            }
-            val outcome = silentAttempt.getOrNull()
+            val outcome = runCatching { silentAction(shizuku) }.getOrNull()
             if (outcome != null && !outcome.requiresFallback) {
                 return outcome.copy(mode = InstallMode.SHIZUKU_SILENT)
             }
         }
+        return fallbackAction()
+    }
 
-        val dispatched = platformGateway.requestUninstallPackage(clonePackageName)
-        return InstallOutcome(
-            succeeded = dispatched,
-            mode = InstallMode.SYSTEM_INSTALLER,
-            message = if (dispatched) null else "系统卸载器未完成卸载或用户取消操作",
-        )
+    private fun resolveBatchExecutionMode(
+        initialMode: InstallMode,
+        itemModes: List<InstallMode>,
+    ): Pair<InstallMode, Boolean> {
+        val usedSystem = itemModes.any { it == InstallMode.SYSTEM_INSTALLER }
+        val usedShizuku = itemModes.any { it == InstallMode.SHIZUKU_SILENT }
+        val resolvedMode = when {
+            usedSystem -> InstallMode.SYSTEM_INSTALLER
+            usedShizuku -> InstallMode.SHIZUKU_SILENT
+            else -> initialMode
+        }
+        return resolvedMode to (initialMode == InstallMode.SHIZUKU_SILENT && usedSystem)
     }
 
     private fun cleanupCachedCloneApk(clonePackageName: String) {
@@ -1097,6 +1199,7 @@ class CloneOrchestrator(
         const val CLONE_PACKAGE_PREFIX = "com.infinitecloner.clone."
         const val STUB_TEMPLATE_PACKAGE = "com.infinitecloner.stub.template"
         private const val CLONE_SEED_ASSET_ENTRY = "assets/ic_clone_seed.json"
+        private const val MISSING_INSTALL_PERMISSION_ERROR = "请先授予「安装未知应用」权限后再执行覆盖安装"
 
         fun formatVirtualDeviceProfileDigest(profile: VirtualDeviceProfile?): String {
             if (profile == null) return "独立设备档案（首次启动生成）"

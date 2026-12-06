@@ -103,24 +103,35 @@ class StubApplication : Application() {
     }
 
     private fun collectCloneDataDirsForReset(base: Context): List<File> {
-        val dirs = mutableListOf<File>()
-        val dataDir = base.dataDir
-        if (dataDir != null && dataDir.isDirectory) {
-            dirs += File(dataDir, "shared_prefs")
-            dirs += File(dataDir, "databases")
-            dirs += File(dataDir, "cache")
-            dirs += File(dataDir, "code_cache")
-            dirs += File(dataDir, "no_backup")
-            dataDir.listFiles()?.forEach { child ->
-                if (child.isDirectory && child.name.startsWith("app_")) {
-                    dirs += child
-                }
+        val dirs = linkedSetOf<File>()
+        val filesCanonical = runCatching { base.filesDir.canonicalPath }.getOrNull()
+
+        fun addDataDirChildren(root: File?) {
+            if (root == null || !root.isDirectory) return
+            root.listFiles()?.forEach { child ->
+                if (!child.isDirectory || child.name == "lib") return@forEach
+                val childCanonical = runCatching { child.canonicalPath }.getOrNull()
+                if (childCanonical != null && childCanonical == filesCanonical) return@forEach
+                dirs += child
             }
         }
-        runCatching { base.getExternalFilesDir(null)?.parentFile }.getOrNull()?.let { externalAppDir ->
-            dirs += externalAppDir
+
+        // Internal credential-encrypted storage (/data/user/<uid>/<clonePkg>/*)
+        addDataDirChildren(base.dataDir)
+
+        // Internal device-protected storage (/data/user_de/<uid>/<clonePkg>/*)
+        runCatching { base.createDeviceProtectedStorageContext().dataDir }
+            .getOrNull()
+            ?.let { deDataDir -> addDataDirChildren(deDataDir) }
+
+        // External app-specific storage (/Android/data, /Android/obb, /Android/media)
+        runCatching { base.getExternalFilesDir(null)?.parentFile }.getOrNull()?.let { dirs += it }
+        runCatching { base.obbDir }.getOrNull()?.let { dirs += it }
+        @Suppress("DEPRECATION")
+        runCatching { base.externalMediaDirs }.getOrNull()?.forEach { mediaDir ->
+            if (mediaDir != null) dirs += mediaDir
         }
-        return dirs
+        return dirs.toList()
     }
 
     private fun recordStartupFailure(

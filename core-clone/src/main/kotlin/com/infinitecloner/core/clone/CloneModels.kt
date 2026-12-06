@@ -147,6 +147,12 @@ data class InstalledCloneGroup(
     val pendingUpgradeCount: Int,
 )
 
+data class ManagerWorkspaceSnapshot(
+    val signingCertificateSha256: String,
+    val cloneGroups: List<InstalledCloneGroup>,
+    val sourceApps: List<SourceAppCatalogItem>,
+)
+
 enum class DataClearMode {
     SHIZUKU_PM_CLEAR,
     DEFERRED_SELF_WIPE,
@@ -208,7 +214,7 @@ data class UninstallItemResult(
     val clonePackageName: String,
     val slotNumber: Int,
     val displayName: String,
-    val installMode: InstallMode,
+    val executionMode: InstallMode,
     val succeeded: Boolean,
     val errorMessage: String? = null,
 )
@@ -217,8 +223,8 @@ data class BatchUninstallResult(
     val sourcePackageName: String,
     val totalCount: Int,
     val items: List<UninstallItemResult>,
-    val installModeUsed: InstallMode,
-    val fellBackToSystemInstaller: Boolean = false,
+    val executionModeUsed: InstallMode,
+    val fellBackToSystemUninstaller: Boolean = false,
 ) {
     val succeededCount: Int get() = items.count { it.succeeded }
     val failedCount: Int get() = items.size - succeededCount

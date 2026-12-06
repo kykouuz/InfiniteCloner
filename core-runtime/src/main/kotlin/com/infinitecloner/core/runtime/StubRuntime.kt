@@ -176,8 +176,15 @@ object StubRuntime {
         }
 
         return when {
-            assetSeed != null && (persistedSeed == null || assetSeed.seedVersion > persistedSeed.seedVersion) -> {
-                val shouldSelfWipe = persistedSeed != null && assetSeed.wipeDataOnApply
+            assetSeed != null && (
+                persistedSeed == null ||
+                    assetSeed.seedVersion > persistedSeed.seedVersion ||
+                    assetSeed.resetGeneration > persistedSeed.resetGeneration
+                ) -> {
+                val shouldSelfWipe = when {
+                    persistedSeed == null -> assetSeed.wipeDataOnApply || assetSeed.resetGeneration > 0
+                    else -> assetSeed.wipeDataOnApply || assetSeed.resetGeneration > persistedSeed.resetGeneration
+                }
                 if (shouldSelfWipe) {
                     wipeDirectoryContents(privateStorageDir)
                     for (extraDir in additionalDataDirsToWipe) {

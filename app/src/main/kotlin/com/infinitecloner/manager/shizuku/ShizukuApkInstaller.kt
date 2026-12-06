@@ -68,50 +68,14 @@ class ShizukuApkInstaller(
                 message = "安装包不存在：${apkFile.name}",
             )
         }
-        if (status() != ShizukuStatus.READY) {
-            return InstallOutcome(
-                succeeded = false,
-                mode = InstallMode.SHIZUKU_SILENT,
-                message = "Shizuku 未激活或未授权",
-                requiresFallback = true,
-            )
-        }
-
-        val service = getOrBindService()
-            ?: return InstallOutcome(
-                succeeded = false,
-                mode = InstallMode.SHIZUKU_SILENT,
-                message = "Shizuku 静默安装服务连接失败",
-                requiresFallback = true,
-            )
-
-        return try {
-            val response = ParcelFileDescriptor.open(apkFile, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
-                service.installApkFromFd(pfd, apkFile.length())
-            }
-            if (response == "OK") {
-                InstallOutcome(
-                    succeeded = true,
-                    mode = InstallMode.SHIZUKU_SILENT,
-                )
-            } else {
-                val detail = response?.removePrefix("ERR:") ?: "静默安装失败"
-                InstallOutcome(
-                    succeeded = false,
-                    mode = InstallMode.SHIZUKU_SILENT,
-                    message = detail,
-                    requiresFallback = false,
-                )
-            }
-        } catch (err: Exception) {
-            unbindCurrent()
-            InstallOutcome(
-                succeeded = false,
-                mode = InstallMode.SHIZUKU_SILENT,
-                message = "Shizuku 通道中断：${err.message ?: err.javaClass.simpleName}",
-                requiresFallback = true,
-            )
-        }
+        return runPrivilegedPackageOp(
+            actionLabel = "静默安装",
+            invoke = { service ->
+                ParcelFileDescriptor.open(apkFile, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                    service.installApkFromFd(pfd, apkFile.length())
+                }
+            },
+        )
     }
 
     override fun uninstallSilently(packageName: String): InstallOutcome {
@@ -158,11 +122,14 @@ class ShizukuApkInstaller(
                 )
             } else {
                 val detail = response?.removePrefix("ERR:") ?: "${actionLabel}失败"
+                val isTransportOrTimeoutError = response == null ||
+                    response.startsWith("ERR:-1:") ||
+                    response.startsWith("ERR:-2:")
                 InstallOutcome(
                     succeeded = false,
                     mode = InstallMode.SHIZUKU_SILENT,
                     message = detail,
-                    requiresFallback = false,
+                    requiresFallback = isTransportOrTimeoutError,
                 )
             }
         } catch (err: Exception) {

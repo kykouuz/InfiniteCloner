@@ -22,6 +22,7 @@ data class CloneSeed(
     val virtualDeviceProfile: VirtualDeviceProfile? = null,
     val customRemark: String? = null,
     val wipeDataOnApply: Boolean = false,
+    val resetGeneration: Int = 0,
 )
 
 data class SourceAppRuntimeInfo(
