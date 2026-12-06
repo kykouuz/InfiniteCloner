@@ -5,6 +5,7 @@ import android.app.ActivityManager
 import android.app.NotificationManager
 import android.content.AttributionSource
 import android.content.ComponentName
+import android.content.ContentResolver
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
@@ -12,7 +13,10 @@ import android.content.pm.ComponentInfo
 import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.content.pm.VersionedPackage
+import android.database.MatrixCursor
+import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.os.IBinder
 import android.os.IInterface
 import android.os.Process
@@ -22,8 +26,11 @@ import android.view.inputmethod.EditorInfo
 import com.infinitecloner.core.runtime.AttributionSourceEntry
 import com.infinitecloner.core.runtime.CloneIdentityContext
 import com.infinitecloner.core.runtime.CloneStoragePolicyContext
+import com.infinitecloner.core.runtime.DeviceIdentifierCursorDecision
+import com.infinitecloner.core.runtime.DeviceIdentifierDecision
 import com.infinitecloner.core.runtime.PackageQueryResolution
 import com.infinitecloner.core.runtime.StubRuntime
+import com.infinitecloner.core.runtime.VirtualDeviceProfile
 import java.lang.reflect.InvocationHandler
 import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Method
@@ -74,12 +81,14 @@ internal object DualFaceBinderHooks {
         "usagestats",
         "media_session",
         "shortcut",
+        "device_identifiers",
     )
 
     fun install(
         base: Context,
         identity: CloneIdentityContext,
         storageContext: CloneStoragePolicyContext,
+        virtualDeviceProfile: VirtualDeviceProfile,
         genuineSourcePackageInfo: PackageInfo,
         cloneBaseAppInfo: ApplicationInfo,
     ) {
@@ -90,17 +99,17 @@ internal object DualFaceBinderHooks {
         hookPackageManager(base, identity, genuineSourcePackageInfo, cloneBaseAppInfo)
 
         // 2. Hook ActivityManager & ActivityTaskManager cached singletons
-        hookActivityManagerSingletons(identity, storageContext)
+        hookActivityManagerSingletons(identity, storageContext, virtualDeviceProfile)
 
-        // 3. Hook PermissionManager, NotificationManager, WindowManager cached singletons
-        hookCachedStaticServices(identity, storageContext)
+        // 3. Hook PermissionManager, NotificationManager, WindowManager, Settings & cached providers
+        hookCachedStaticServices(identity, storageContext, virtualDeviceProfile)
 
         // 4. Hook ServiceManager.sCache entries so all newly fetched managers use our dual-face proxy
-        hookServiceManagerCache(identity, storageContext)
+        hookServiceManagerCache(identity, storageContext, virtualDeviceProfile)
 
         Log.i(
             TAG,
-            "Dual-face Binder hooks installed: source=${identity.sourcePackageName}, clone=${identity.clonePackageName}, uid=${identity.cloneUid}",
+            "Dual-face Binder & VirtualDeviceProfile hooks installed: source=${identity.sourcePackageName}, clone=${identity.clonePackageName}, uid=${identity.cloneUid}",
         )
     }
 
@@ -219,6 +228,7 @@ internal object DualFaceBinderHooks {
     private fun hookActivityManagerSingletons(
         identity: CloneIdentityContext,
         storageContext: CloneStoragePolicyContext,
+        virtualDeviceProfile: VirtualDeviceProfile,
     ) {
         // ActivityManager.IActivityManagerSingleton
         runCatching {
@@ -229,7 +239,7 @@ internal object DualFaceBinderHooks {
                 val rawAm = getMethod?.invoke(singleton)
                 if (rawAm != null) {
                     val amIface = Class.forName("android.app.IActivityManager")
-                    val proxyAm = wrapInterface(rawAm, amIface, identity, storageContext)
+                    val proxyAm = wrapInterface(rawAm, amIface, identity, storageContext, virtualDeviceProfile)
                     AndroidReflection.setFieldValue(singleton, "mInstance", proxyAm)
                 }
             }
@@ -245,7 +255,7 @@ internal object DualFaceBinderHooks {
                 val rawAtm = getMethod?.invoke(singleton)
                 if (rawAtm != null) {
                     val atmIface = Class.forName("android.app.IActivityTaskManager")
-                    val proxyAtm = wrapInterface(rawAtm, atmIface, identity, storageContext)
+                    val proxyAtm = wrapInterface(rawAtm, atmIface, identity, storageContext, virtualDeviceProfile)
                     AndroidReflection.setFieldValue(singleton, "mInstance", proxyAtm)
                 }
             }
@@ -256,6 +266,7 @@ internal object DualFaceBinderHooks {
     private fun hookCachedStaticServices(
         identity: CloneIdentityContext,
         storageContext: CloneStoragePolicyContext,
+        virtualDeviceProfile: VirtualDeviceProfile,
     ) {
         // ActivityThread.sPermissionManager
         runCatching {
@@ -264,7 +275,7 @@ internal object DualFaceBinderHooks {
             val rawPerm = getPermMethod?.invoke(null)
             if (rawPerm != null) {
                 val permIface = Class.forName("android.permission.IPermissionManager")
-                val proxyPerm = wrapInterface(rawPerm, permIface, identity, storageContext)
+                val proxyPerm = wrapInterface(rawPerm, permIface, identity, storageContext, virtualDeviceProfile)
                 AndroidReflection.findField(atClass, "sPermissionManager")?.set(null, proxyPerm)
             }
         }.onFailure { Log.w(TAG, "Failed hooking sPermissionManager", it) }
@@ -275,7 +286,7 @@ internal object DualFaceBinderHooks {
             val rawNm = getService?.invoke(null)
             if (rawNm != null) {
                 val nmIface = Class.forName("android.app.INotificationManager")
-                val proxyNm = wrapInterface(rawNm, nmIface, identity, storageContext)
+                val proxyNm = wrapInterface(rawNm, nmIface, identity, storageContext, virtualDeviceProfile)
                 AndroidReflection.findField(NotificationManager::class.java, "sService")?.set(null, proxyNm)
             }
         }.onFailure { Log.w(TAG, "Failed hooking NotificationManager.sService", it) }
@@ -287,14 +298,14 @@ internal object DualFaceBinderHooks {
             val rawWms = getWms?.invoke(null)
             if (rawWms != null) {
                 val wmsIface = Class.forName("android.view.IWindowManager")
-                val proxyWms = wrapInterface(rawWms, wmsIface, identity, storageContext)
+                val proxyWms = wrapInterface(rawWms, wmsIface, identity, storageContext, virtualDeviceProfile)
                 AndroidReflection.findField(wmgClass, "sWindowManagerService")?.set(null, proxyWms)
             }
             val sSessionField = AndroidReflection.findField(wmgClass, "sWindowSession")
             val rawSession = sSessionField?.get(null)
             if (rawSession != null && !Proxy.isProxyClass(rawSession.javaClass)) {
                 val wsIface = Class.forName("android.view.IWindowSession")
-                sSessionField.set(null, wrapInterface(rawSession, wsIface, identity, storageContext))
+                sSessionField.set(null, wrapInterface(rawSession, wsIface, identity, storageContext, virtualDeviceProfile))
             }
         }.onFailure { Log.w(TAG, "Failed hooking WindowManagerGlobal", it) }
 
@@ -305,11 +316,11 @@ internal object DualFaceBinderHooks {
             val rawImm = cacheField?.get(null)
             if (rawImm != null && !Proxy.isProxyClass(rawImm.javaClass)) {
                 val immIface = Class.forName("com.android.internal.view.IInputMethodManager")
-                cacheField.set(null, wrapInterface(rawImm, immIface, identity, storageContext))
+                cacheField.set(null, wrapInterface(rawImm, immIface, identity, storageContext, virtualDeviceProfile))
             }
         }.onFailure { Log.w(TAG, "Failed hooking IInputMethodManagerGlobalInvoker", it) }
 
-        // Wrap any already-cached Settings ContentProviderProxy instances
+        // Wrap any already-cached Settings ContentProviderProxy instances & clear stale Settings.Secure cache
         runCatching {
             val cpIface = Class.forName("android.content.IContentProvider")
             val settingsClasses = listOf(
@@ -321,18 +332,41 @@ internal object DualFaceBinderHooks {
                 runCatching {
                     val cls = Class.forName(clsName)
                     val cache = AndroidReflection.findField(cls, "sNameValueCache")?.get(null) ?: return@runCatching
+                    if (clsName.endsWith("\$Secure")) {
+                        (AndroidReflection.getFieldValue(cache, "mValues") as? MutableMap<*, *>)?.clear()
+                        AndroidReflection.setFieldValue(cache, "mGenerationTracker", null)
+                    }
                     val holder = AndroidReflection.getFieldValue(cache, "mProviderHolder") ?: return@runCatching
                     val rawCp = AndroidReflection.getFieldValue(holder, "mContentProvider") ?: return@runCatching
                     if (!Proxy.isProxyClass(rawCp.javaClass)) {
                         AndroidReflection.setFieldValue(
                             holder,
                             "mContentProvider",
-                            wrapInterface(rawCp, cpIface, identity, storageContext),
+                            wrapInterface(rawCp, cpIface, identity, storageContext, virtualDeviceProfile),
                         )
                     }
                 }
             }
         }.onFailure { Log.w(TAG, "Failed wrapping cached Settings providers", it) }
+
+        // Wrap any IContentProvider already cached in ActivityThread.mProviderMap
+        runCatching {
+            val cpIface = Class.forName("android.content.IContentProvider")
+            val atClass = Class.forName("android.app.ActivityThread")
+            val currentAt = AndroidReflection.findMethod(atClass, "currentActivityThread")?.invoke(null) ?: return@runCatching
+            val providerMap = AndroidReflection.getFieldValue(currentAt, "mProviderMap") as? Map<*, *> ?: return@runCatching
+            for (record in providerMap.values) {
+                if (record == null) continue
+                val rawCp = AndroidReflection.getFieldValue(record, "mProvider") ?: continue
+                if (!Proxy.isProxyClass(rawCp.javaClass)) {
+                    AndroidReflection.setFieldValue(
+                        record,
+                        "mProvider",
+                        wrapInterface(rawCp, cpIface, identity, storageContext, virtualDeviceProfile),
+                    )
+                }
+            }
+        }.onFailure { Log.w(TAG, "Failed wrapping ActivityThread.mProviderMap", it) }
     }
 
     @Suppress("UNCHECKED_CAST")
@@ -340,6 +374,7 @@ internal object DualFaceBinderHooks {
     private fun hookServiceManagerCache(
         identity: CloneIdentityContext,
         storageContext: CloneStoragePolicyContext,
+        virtualDeviceProfile: VirtualDeviceProfile,
     ) {
         runCatching {
             val smClass = Class.forName("android.os.ServiceManager")
@@ -354,7 +389,7 @@ internal object DualFaceBinderHooks {
                         val proxyBinder = Proxy.newProxyInstance(
                             IBinder::class.java.classLoader,
                             arrayOf(IBinder::class.java),
-                            BinderProxyHandler(rawBinder, identity, storageContext),
+                            BinderProxyHandler(rawBinder, identity, storageContext, virtualDeviceProfile),
                         ) as IBinder
                         sCache[serviceName] = proxyBinder
                     }
@@ -370,6 +405,7 @@ internal object DualFaceBinderHooks {
         ifaceClass: Class<*>,
         identity: CloneIdentityContext,
         storageContext: CloneStoragePolicyContext,
+        virtualDeviceProfile: VirtualDeviceProfile,
     ): Any {
         if (Proxy.isProxyClass(rawService.javaClass)) return rawService
         return Proxy.newProxyInstance(
@@ -380,6 +416,7 @@ internal object DualFaceBinderHooks {
                 ifaceName = ifaceClass.name,
                 identity = identity,
                 storageContext = storageContext,
+                virtualDeviceProfile = virtualDeviceProfile,
             ),
         )
     }
@@ -388,6 +425,7 @@ internal object DualFaceBinderHooks {
         private val rawBinder: IBinder,
         private val identity: CloneIdentityContext,
         private val storageContext: CloneStoragePolicyContext,
+        private val virtualDeviceProfile: VirtualDeviceProfile,
     ) : InvocationHandler {
         override fun invoke(proxy: Any, method: Method, args: Array<out Any?>?): Any? {
             if (method.name == "queryLocalInterface" && args != null && args.size == 1 && args[0] is String) {
@@ -400,7 +438,7 @@ internal object DualFaceBinderHooks {
                     }
                     val realService = asInterface?.invoke(null, rawBinder)
                     if (realService != null) {
-                        return wrapInterface(realService, stubInterface, identity, storageContext)
+                        return wrapInterface(realService, stubInterface, identity, storageContext, virtualDeviceProfile)
                     }
                 }
             }
@@ -425,6 +463,15 @@ internal object DualFaceBinderHooks {
             }
             if (name == "getNameForUid" && mutableArgs != null && mutableArgs.isNotEmpty() && mutableArgs[0] == identity.cloneUid) {
                 return identity.sourcePackageName
+            }
+            if (name == "setComponentEnabledSetting" || name == "setComponentEnabledSettings") {
+                val targetsSourceComponent = mutableArgs?.any { arg ->
+                    arg is ComponentName &&
+                        (arg.packageName == identity.sourcePackageName || arg.packageName == identity.clonePackageName)
+                } == true
+                if (targetsSourceComponent || name == "setComponentEnabledSettings") {
+                    return null
+                }
             }
             if (name == "hasSigningCertificateByUid" && mutableArgs != null && mutableArgs.isNotEmpty() && mutableArgs[0] == identity.cloneUid) {
                 val genuineUid = genuineSourcePackageInfo.applicationInfo?.uid
@@ -511,11 +558,31 @@ internal object DualFaceBinderHooks {
         private val ifaceName: String,
         private val identity: CloneIdentityContext,
         private val storageContext: CloneStoragePolicyContext,
+        private val virtualDeviceProfile: VirtualDeviceProfile,
     ) : InvocationHandler {
 
         override fun invoke(proxy: Any, method: Method, args: Array<out Any?>?): Any? {
             val methodName = method.name
             val mutableArgs: Array<Any?>? = args?.let { src -> Array(src.size) { idx -> src[idx] } }
+
+            // Intercept device hardware serial service calls (GPS & motion sensors pass through untouched)
+            if (ifaceName.endsWith("IDeviceIdentifiersPolicyService")) {
+                val decision = StubRuntime.resolveDeviceIdentifierServiceCall(
+                    serviceInterface = ifaceName,
+                    methodName = methodName,
+                    profile = virtualDeviceProfile,
+                )
+                if (decision is DeviceIdentifierDecision.SpoofString) {
+                    return decision.value
+                }
+            }
+
+            // Intercept Settings.Secure.ANDROID_ID and vivo OriginOS IdProvider (OAID/VAID/AAID/UDID)
+            if (ifaceName.endsWith("IContentProvider") && mutableArgs != null) {
+                interceptContentProviderDeviceIdentifiers(methodName, mutableArgs)?.let { spoofed ->
+                    return spoofed
+                }
+            }
 
             if (mutableArgs != null) {
                 for (i in mutableArgs.indices) {
@@ -593,12 +660,13 @@ internal object DualFaceBinderHooks {
             val result = invokeSafely(target, method, mutableArgs)
 
             // Wrap IContentProvider inside ContentProviderHolder returned by IActivityManager.getContentProvider*
-            // so every ContentProviderProxy call (Settings, MediaStore, SAF, etc.) aligns AttributionSource & caller pkg.
+            // so every ContentProviderProxy call (Settings, vivo IdProvider, MediaStore, SAF, etc.) aligns AttributionSource
+            // and intercepts ANDROID_ID / OAID.
             if (result != null &&
                 ifaceName.endsWith("IActivityManager") &&
                 methodName.startsWith("getContentProvider")
             ) {
-                wrapContentProviderHolder(result, identity, storageContext)
+                wrapContentProviderHolder(result, identity, storageContext, virtualDeviceProfile)
             }
 
             // Wrap IWindowSession returned by IWindowManager.openSession so LayoutParams.packageName aligns to clonePkg
@@ -608,23 +676,83 @@ internal object DualFaceBinderHooks {
             ) {
                 val wsIface = runCatching { Class.forName("android.view.IWindowSession") }.getOrNull()
                 if (wsIface != null) {
-                    return wrapInterface(result, wsIface, identity, storageContext)
+                    return wrapInterface(result, wsIface, identity, storageContext, virtualDeviceProfile)
                 }
             }
 
             return result
         }
 
+        private fun interceptContentProviderDeviceIdentifiers(
+            methodName: String,
+            args: Array<Any?>,
+        ): Any? {
+            if (methodName == "call") {
+                val (authority, callMethod, key) = when {
+                    args.size >= 5 -> Triple(
+                        args[args.size - 4] as? String,
+                        args[args.size - 3] as? String,
+                        args[args.size - 2] as? String,
+                    )
+                    args.size == 4 -> Triple(null, args[1] as? String, args[2] as? String)
+                    else -> Triple(null, null, null)
+                }
+                val decision = StubRuntime.resolveSettingsCall(
+                    authority = authority,
+                    method = callMethod,
+                    key = key,
+                    profile = virtualDeviceProfile,
+                )
+                if (decision is DeviceIdentifierDecision.SpoofString) {
+                    return Bundle().apply { putString("value", decision.value) }
+                }
+                return null
+            }
+
+            if (methodName == "query") {
+                val uri = args.firstOrNull { it is Uri } as? Uri ?: return null
+                @Suppress("UNCHECKED_CAST")
+                val projection = (args.firstOrNull { it is Array<*> && it.isArrayOf<String>() } as? Array<String>)?.toList()
+                val queryArgs = args.firstOrNull { it is Bundle } as? Bundle
+                val selection = queryArgs?.getString(ContentResolver.QUERY_ARG_SQL_SELECTION)
+                val selectionArgs = queryArgs?.getStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS)?.toList()
+
+                return when (
+                    val decision = StubRuntime.resolveDeviceIdentifierQuery(
+                        authority = uri.authority,
+                        path = uri.path,
+                        selection = selection,
+                        selectionArgs = selectionArgs,
+                        projection = projection,
+                        profile = virtualDeviceProfile,
+                    )
+                ) {
+                    is DeviceIdentifierCursorDecision.SpoofRow -> {
+                        MatrixCursor(decision.columns.toTypedArray(), 1).apply {
+                            addRow(decision.values.toTypedArray())
+                        }
+                    }
+                    is DeviceIdentifierCursorDecision.SpoofEmpty -> {
+                        MatrixCursor(decision.columns.toTypedArray(), 0)
+                    }
+                    DeviceIdentifierCursorDecision.PassThrough -> null
+                }
+            }
+
+            return null
+        }
+
         private fun wrapContentProviderHolder(
             holder: Any,
             identity: CloneIdentityContext,
             storageContext: CloneStoragePolicyContext,
+            virtualDeviceProfile: VirtualDeviceProfile,
         ) {
             runCatching {
                 val rawProvider = AndroidReflection.getFieldValue(holder, "provider") ?: return
                 if (Proxy.isProxyClass(rawProvider.javaClass)) return
                 val cpIface = Class.forName("android.content.IContentProvider")
-                val wrapped = wrapInterface(rawProvider, cpIface, identity, storageContext)
+                val wrapped = wrapInterface(rawProvider, cpIface, identity, storageContext, virtualDeviceProfile)
                 AndroidReflection.setFieldValue(holder, "provider", wrapped)
             }.onFailure {
                 Log.w(TAG, "Failed wrapping ContentProviderHolder.provider", it)

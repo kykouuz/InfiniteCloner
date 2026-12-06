@@ -2,6 +2,14 @@ package com.infinitecloner.core.runtime
 
 import java.io.File
 
+data class VirtualDeviceProfile(
+    val androidId: String,
+    val oaid: String,
+    val vaid: String,
+    val aaid: String,
+    val hardwareSerial: String,
+)
+
 data class CloneSeed(
     val seedVersion: Int,
     val targetPackageName: String,
@@ -11,6 +19,7 @@ data class CloneSeed(
     val slotNumber: Int,
     val sourceVersionCode: Long,
     val createdAtEpochMs: Long,
+    val virtualDeviceProfile: VirtualDeviceProfile? = null,
 )
 
 data class SourceAppRuntimeInfo(
@@ -18,12 +27,27 @@ data class SourceAppRuntimeInfo(
     val versionCode: Long,
     val baseApkPath: String,
     val splitApkPaths: List<String> = emptyList(),
+    val splitNames: List<String> = emptyList(),
     val nativeLibraryDir: String? = null,
     val applicationClassName: String? = null,
     val appComponentFactory: String? = null,
     val launcherActivityName: String? = null,
     val applicationThemeResId: Int = 0,
 )
+
+data class SourceApkLoadPlan(
+    val baseApkPath: String,
+    val splitApkPaths: List<String>,
+    val codeApkPaths: List<String>,
+    val resourceApkPaths: List<String>,
+    val nativeLibrarySearchPaths: List<String>,
+) {
+    val dexPath: String
+        get() = codeApkPaths.joinToString(File.pathSeparator)
+
+    val nativeLibrarySearchPath: String
+        get() = nativeLibrarySearchPaths.joinToString(File.pathSeparator)
+}
 
 sealed class BootstrapDecision {
     data class LaunchSourceApp(
@@ -96,3 +120,21 @@ data class AttributionSourceEntry(
     val packageName: String?,
     val attributionTag: String? = null,
 )
+
+sealed class DeviceIdentifierDecision {
+    data class SpoofString(val value: String) : DeviceIdentifierDecision()
+    data object PassThrough : DeviceIdentifierDecision()
+}
+
+sealed class DeviceIdentifierCursorDecision {
+    data class SpoofRow(
+        val columns: List<String>,
+        val values: List<Any?>,
+    ) : DeviceIdentifierCursorDecision()
+
+    data class SpoofEmpty(
+        val columns: List<String>,
+    ) : DeviceIdentifierCursorDecision()
+
+    data object PassThrough : DeviceIdentifierCursorDecision()
+}

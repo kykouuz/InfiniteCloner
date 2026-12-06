@@ -2,6 +2,7 @@ package com.infinitecloner.core.clone
 
 import com.infinitecloner.core.runtime.CloneSeed
 import com.infinitecloner.core.runtime.CloneSeedCodec
+import com.infinitecloner.core.runtime.StubRuntime
 import java.io.File
 import java.security.MessageDigest
 
@@ -19,7 +20,8 @@ class CloneOrchestrator(
             .filterNot { it.isSystemApp }
             .filterNot { isInfiniteClonerPackage(it.packageName) }
             .map { app ->
-                val (compatibility, reason) = AbiInspector.inspect(app.allApkFiles())
+                val allApks = app.allApkFiles()
+                val (compatibility, reason) = AbiInspector.inspect(allApks)
                 SourceAppCatalogItem(
                     packageName = app.packageName,
                     displayName = app.displayName,
@@ -27,6 +29,7 @@ class CloneOrchestrator(
                     versionCode = app.versionCode,
                     abiCompatibility = compatibility,
                     incompatibilityReason = reason,
+                    splitApkCount = (allApks.size - 1).coerceAtLeast(0),
                 )
             }
             .sortedBy { it.displayName.lowercase() }
@@ -57,6 +60,7 @@ class CloneOrchestrator(
             requestedPermissions = sourceApp.requestedPermissions,
             foregroundServiceTypes = safeForegroundServiceTypes,
         )
+        val virtualDeviceProfile = StubRuntime.generateVirtualDeviceProfile()
         val seedJson = CloneSeedCodec.encode(
             CloneSeed(
                 seedVersion = 1,
@@ -67,6 +71,7 @@ class CloneOrchestrator(
                 slotNumber = slotNumber,
                 sourceVersionCode = sourceApp.versionCode,
                 createdAtEpochMs = System.currentTimeMillis(),
+                virtualDeviceProfile = virtualDeviceProfile,
             ),
         )
 
@@ -92,6 +97,7 @@ class CloneOrchestrator(
             apkFile = outputApk,
             signingCertificateSha256 = signingMaterial.sha256Fingerprint,
             installDispatched = dispatched,
+            virtualDeviceProfile = virtualDeviceProfile,
         )
     }
 
@@ -121,8 +127,15 @@ class CloneOrchestrator(
 
     private fun InstalledSourceApp.allApkFiles(): List<File> =
         buildList {
-            add(baseApkPath)
-            addAll(splitApkPaths)
+            val seen = linkedSetOf<String>()
+            if (seen.add(baseApkPath.path)) {
+                add(baseApkPath)
+            }
+            for (split in splitApkPaths) {
+                if (seen.add(split.path)) {
+                    add(split)
+                }
+            }
         }
 
     companion object {

@@ -7,6 +7,9 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.io.File
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 
 class StubRuntimeTest {
 
@@ -304,5 +307,410 @@ class StubRuntimeTest {
             "com.android.providers.media.documents",
             StubRuntime.resolveProviderAuthority("com.android.providers.media.documents", sourceOwnedAuthorities, identity),
         )
+    }
+
+    @Test
+    fun persistsVirtualDeviceProfileAutonomouslyAcrossColdStartsAndRotatesOnlyOnNewerSeedVersion() {
+        val slot1Dir = tempFolder.newFolder("slot1_private")
+        val slot2Dir = tempFolder.newFolder("slot2_private")
+        val sourceInfo = SourceAppRuntimeInfo(
+            packageName = "com.zjwh.android_wh_physicalfitness",
+            versionCode = 401L,
+            baseApkPath = "/data/app/sport/base.apk",
+            launcherActivityName = "com.zjwh.android_wh_physicalfitness.mvi.splash.SplashActivity",
+        )
+
+        val profile1 = StubRuntime.generateVirtualDeviceProfile()
+        val profile2 = StubRuntime.generateVirtualDeviceProfile()
+        assertFalse("Generated profiles must be distinct", profile1.androidId == profile2.androidId)
+        assertFalse("Generated OAIDs must be distinct", profile1.oaid == profile2.oaid)
+
+        val seed1Json = CloneSeedCodec.encode(
+            CloneSeed(
+                seedVersion = 1,
+                targetPackageName = sourceInfo.packageName,
+                sourceDisplayName = "运动世界",
+                clonePackageName = "com.infinitecloner.clone.sport.s1",
+                cloneDisplayName = "运动世界 #1",
+                slotNumber = 1,
+                sourceVersionCode = 401L,
+                createdAtEpochMs = 1733460000000L,
+                virtualDeviceProfile = profile1,
+            ),
+        )
+        val seed2Json = CloneSeedCodec.encode(
+            CloneSeed(
+                seedVersion = 1,
+                targetPackageName = sourceInfo.packageName,
+                sourceDisplayName = "运动世界",
+                clonePackageName = "com.infinitecloner.clone.sport.s2",
+                cloneDisplayName = "运动世界 #2",
+                slotNumber = 2,
+                sourceVersionCode = 401L,
+                createdAtEpochMs = 1733460001000L,
+                virtualDeviceProfile = profile2,
+            ),
+        )
+
+        val slot1Boot1 = StubRuntime.bootstrap(seed1Json, slot1Dir) { sourceInfo } as BootstrapDecision.LaunchSourceApp
+        val slot1Boot2 = StubRuntime.bootstrap(seed1Json, slot1Dir) { sourceInfo } as BootstrapDecision.LaunchSourceApp
+        val slot1Boot3NoAsset = StubRuntime.bootstrap(null, slot1Dir) { sourceInfo } as BootstrapDecision.LaunchSourceApp
+        val slot2Boot1 = StubRuntime.bootstrap(seed2Json, slot2Dir) { sourceInfo } as BootstrapDecision.LaunchSourceApp
+
+        // Same clone keeps constant ANDROID_ID / OAID across repeated cold starts
+        assertEquals(profile1, slot1Boot1.seed.virtualDeviceProfile)
+        assertEquals(profile1, slot1Boot2.seed.virtualDeviceProfile)
+        assertEquals(profile1, slot1Boot3NoAsset.seed.virtualDeviceProfile)
+
+        // Different clone slots stay strictly isolated
+        assertEquals(profile2, slot2Boot1.seed.virtualDeviceProfile)
+        assertFalse(slot1Boot1.seed.virtualDeviceProfile!!.androidId == slot2Boot1.seed.virtualDeviceProfile!!.androidId)
+        assertFalse(slot1Boot1.seed.virtualDeviceProfile!!.oaid == slot2Boot1.seed.virtualDeviceProfile!!.oaid)
+
+        // Legacy seed without virtualDeviceProfile auto-generates once and stays stable across restarts
+        val legacyDir = tempFolder.newFolder("legacy_private")
+        val legacySeedJson = """
+            {"seedVersion":1,"targetPackageName":"com.zjwh.android_wh_physicalfitness","sourceDisplayName":"运动世界","clonePackageName":"com.infinitecloner.clone.sport.s3","cloneDisplayName":"运动世界 #3","slotNumber":3,"sourceVersionCode":401,"createdAtEpochMs":1733460002000}
+        """.trimIndent()
+        val legacyBoot1 = StubRuntime.bootstrap(legacySeedJson, legacyDir) { sourceInfo } as BootstrapDecision.LaunchSourceApp
+        val legacyBoot2 = StubRuntime.bootstrap(legacySeedJson, legacyDir) { sourceInfo } as BootstrapDecision.LaunchSourceApp
+        assertNotNull(legacyBoot1.seed.virtualDeviceProfile)
+        assertEquals(legacyBoot1.seed.virtualDeviceProfile, legacyBoot2.seed.virtualDeviceProfile)
+
+        // Newer seedVersion (e.g. device-reset / 换机重置) rotates the persisted profile
+        val rotatedProfile = StubRuntime.generateVirtualDeviceProfile()
+        val rotatedSeedJson = CloneSeedCodec.encode(
+            slot1Boot1.seed.copy(seedVersion = 2, virtualDeviceProfile = rotatedProfile),
+        )
+        val rotatedBoot = StubRuntime.bootstrap(rotatedSeedJson, slot1Dir) { sourceInfo } as BootstrapDecision.LaunchSourceApp
+        assertEquals(rotatedProfile, rotatedBoot.seed.virtualDeviceProfile)
+        assertFalse(profile1.oaid == rotatedBoot.seed.virtualDeviceProfile!!.oaid)
+    }
+
+    @Test
+    fun interceptsAndroidIdVivoIdProviderAndHardwareSerialWhilePassingThroughSettingsGpsAndSensors() {
+        val profile = VirtualDeviceProfile(
+            androidId = "1a2b3c4d5e6f7081",
+            oaid = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+            vaid = "1111222233334444555566667777888899990000aaaabbbbccccddddeeeeffff",
+            aaid = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+            hardwareSerial = "9Z8Y7X6W5V4U3T2",
+        )
+
+        // 1. Settings.Secure.ANDROID_ID via IContentProvider.call
+        assertEquals(
+            DeviceIdentifierDecision.SpoofString(profile.androidId),
+            StubRuntime.resolveSettingsCall("settings", "GET_secure", "android_id", profile),
+        )
+        assertEquals(
+            DeviceIdentifierDecision.SpoofString(profile.androidId),
+            StubRuntime.resolveSettingsCall(null, "GET_secure", "android_id", profile),
+        )
+        // Other settings keys pass through untouched
+        assertEquals(
+            DeviceIdentifierDecision.PassThrough,
+            StubRuntime.resolveSettingsCall("settings", "GET_secure", "location_mode", profile),
+        )
+        assertEquals(
+            DeviceIdentifierDecision.PassThrough,
+            StubRuntime.resolveSettingsCall("settings", "GET_global", "android_id", profile),
+        )
+
+        // 2. vivo OriginOS 5 IdProvider (OAID, VAID, AAID, OAIDSTATUS, UDID) via ContentProvider.query
+        assertEquals(
+            DeviceIdentifierCursorDecision.SpoofRow(
+                columns = listOf("id", "key", "value"),
+                values = listOf(0, "OAID", profile.oaid),
+            ),
+            StubRuntime.resolveDeviceIdentifierQuery(
+                authority = "com.vivo.vms.IdProvider",
+                path = "/IdentifierId/OAID",
+                selection = null,
+                selectionArgs = null,
+                projection = null,
+                profile = profile,
+            ),
+        )
+        assertEquals(
+            DeviceIdentifierCursorDecision.SpoofRow(
+                columns = listOf("value"),
+                values = listOf(profile.oaid),
+            ),
+            StubRuntime.resolveDeviceIdentifierQuery(
+                authority = "com.vivo.vms.IdProvider",
+                path = "/IdentifierId/OAID",
+                selection = null,
+                selectionArgs = null,
+                projection = listOf("value"),
+                profile = profile,
+            ),
+        )
+        assertEquals(
+            DeviceIdentifierCursorDecision.SpoofRow(
+                columns = listOf("id", "key", "value"),
+                values = listOf(0, "VAID", profile.vaid),
+            ),
+            StubRuntime.resolveDeviceIdentifierQuery(
+                authority = "com.vivo.vms.IdProvider",
+                path = "/IdentifierId/VAID_com.zjwh.android_wh_physicalfitness",
+                selection = null,
+                selectionArgs = null,
+                projection = null,
+                profile = profile,
+            ),
+        )
+        assertEquals(
+            DeviceIdentifierCursorDecision.SpoofRow(
+                columns = listOf("id", "key", "value"),
+                values = listOf(0, "AAID", profile.aaid),
+            ),
+            StubRuntime.resolveDeviceIdentifierQuery(
+                authority = "com.vivo.vms.IdProvider",
+                path = "/IdentifierId/AAID_com.zjwh.android_wh_physicalfitness",
+                selection = null,
+                selectionArgs = null,
+                projection = null,
+                profile = profile,
+            ),
+        )
+        assertEquals(
+            DeviceIdentifierCursorDecision.SpoofRow(
+                columns = listOf("id", "key", "value"),
+                values = listOf(0, "OAIDSTATUS", "0"),
+            ),
+            StubRuntime.resolveDeviceIdentifierQuery(
+                authority = "com.vivo.vms.IdProvider",
+                path = "/IdentifierId/OAIDSTATUS",
+                selection = null,
+                selectionArgs = null,
+                projection = null,
+                profile = profile,
+            ),
+        )
+        assertEquals(
+            DeviceIdentifierCursorDecision.SpoofEmpty(columns = listOf("id", "key", "value")),
+            StubRuntime.resolveDeviceIdentifierQuery(
+                authority = "com.vivo.vms.IdProvider",
+                path = "/IdentifierId/UDID",
+                selection = null,
+                selectionArgs = null,
+                projection = null,
+                profile = profile,
+            ),
+        )
+
+        // 3. Settings.Secure.ANDROID_ID via ContentResolver.query (direct URI or selectionArgs)
+        assertEquals(
+            DeviceIdentifierCursorDecision.SpoofRow(
+                columns = listOf("name", "value"),
+                values = listOf("android_id", profile.androidId),
+            ),
+            StubRuntime.resolveDeviceIdentifierQuery(
+                authority = "settings",
+                path = "/secure/android_id",
+                selection = null,
+                selectionArgs = null,
+                projection = null,
+                profile = profile,
+            ),
+        )
+        assertEquals(
+            DeviceIdentifierCursorDecision.SpoofRow(
+                columns = listOf("value"),
+                values = listOf(profile.androidId),
+            ),
+            StubRuntime.resolveDeviceIdentifierQuery(
+                authority = "settings",
+                path = "/secure",
+                selection = "name=?",
+                selectionArgs = listOf("android_id"),
+                projection = listOf("value"),
+                profile = profile,
+            ),
+        )
+        assertEquals(
+            DeviceIdentifierCursorDecision.PassThrough,
+            StubRuntime.resolveDeviceIdentifierQuery(
+                authority = "settings",
+                path = "/secure",
+                selection = "name=?",
+                selectionArgs = listOf("location_mode"),
+                projection = listOf("value"),
+                profile = profile,
+            ),
+        )
+        assertEquals(
+            DeviceIdentifierCursorDecision.PassThrough,
+            StubRuntime.resolveDeviceIdentifierQuery(
+                authority = "media",
+                path = "/external/images/media",
+                selection = null,
+                selectionArgs = null,
+                projection = null,
+                profile = profile,
+            ),
+        )
+
+        // 4. Hardware serial intercepted; real GPS & motion sensors pass through untouched
+        assertEquals(
+            DeviceIdentifierDecision.SpoofString(profile.hardwareSerial),
+            StubRuntime.resolveDeviceIdentifierServiceCall(
+                serviceInterface = "android.os.IDeviceIdentifiersPolicyService",
+                methodName = "getSerialForPackage",
+                profile = profile,
+            ),
+        )
+        assertEquals(
+            DeviceIdentifierDecision.SpoofString(profile.hardwareSerial),
+            StubRuntime.resolveDeviceIdentifierServiceCall(
+                serviceInterface = "android.os.IDeviceIdentifiersPolicyService",
+                methodName = "getSerial",
+                profile = profile,
+            ),
+        )
+        assertEquals(
+            DeviceIdentifierDecision.PassThrough,
+            StubRuntime.resolveDeviceIdentifierServiceCall(
+                serviceInterface = "android.location.ILocationManager",
+                methodName = "getLastLocation",
+                profile = profile,
+            ),
+        )
+        assertEquals(
+            DeviceIdentifierDecision.PassThrough,
+            StubRuntime.resolveDeviceIdentifierServiceCall(
+                serviceInterface = "android.frameworks.sensorservice.ISensorManager",
+                methodName = "getSensorList",
+                profile = profile,
+            ),
+        )
+    }
+
+    @Test
+    fun resolvesAndMergesSplitApksIntoCodeResourcesAndArm64NativeLibraryLoadPlan() {
+        val baseApk = createDummyApk(
+            "base.apk",
+            entries = listOf("classes.dex", "classes2.dex", "resources.arsc"),
+        )
+        val featureSplit = createDummyApk(
+            "split_feature_running.apk",
+            entries = listOf("classes.dex", "resources.arsc", "lib/arm64-v8a/libmap_nav.so"),
+        )
+        val arm64Split = createDummyApk(
+            "split_config.arm64_v8a.apk",
+            entries = listOf("lib/arm64-v8a/libflutter.so", "lib/arm64-v8a/libapp.so"),
+        )
+        val zhSplit = createDummyApk(
+            "split_config.zh.apk",
+            entries = listOf("resources.arsc", "res/values-zh/strings.xml"),
+        )
+        val xxhdpiSplit = createDummyApk(
+            "split_config.xxhdpi.apk",
+            entries = listOf("resources.arsc", "res/drawable-xxhdpi/ic_logo.png"),
+        )
+        val arm32OnlySplit = createDummyApk(
+            "split_config.armeabi_v7a.apk",
+            entries = listOf("lib/armeabi-v7a/liblegacy.so"),
+        )
+
+        val splitSourceInfo = SourceAppRuntimeInfo(
+            packageName = "com.example.splitapp",
+            versionCode = 100L,
+            baseApkPath = baseApk.absolutePath,
+            splitApkPaths = listOf(
+                featureSplit.absolutePath,
+                arm64Split.absolutePath,
+                zhSplit.absolutePath,
+                xxhdpiSplit.absolutePath,
+                arm32OnlySplit.absolutePath,
+                // Duplicates & base repeat must be deduplicated cleanly
+                zhSplit.absolutePath,
+                baseApk.absolutePath,
+                "   ",
+            ),
+            nativeLibraryDir = "/data/app/com.example.splitapp/lib/arm64",
+        )
+
+        val plan = StubRuntime.resolveSourceApkLoadPlan(splitSourceInfo)
+
+        assertEquals(baseApk.absolutePath, plan.baseApkPath)
+        assertEquals(
+            listOf(
+                featureSplit.absolutePath,
+                arm64Split.absolutePath,
+                zhSplit.absolutePath,
+                xxhdpiSplit.absolutePath,
+                arm32OnlySplit.absolutePath,
+            ),
+            plan.splitApkPaths,
+        )
+        // Code DEX path includes base + code-bearing feature split (not resource-only/lib-only splits)
+        assertEquals(
+            listOf(baseApk.absolutePath, featureSplit.absolutePath),
+            plan.codeApkPaths,
+        )
+        assertEquals(
+            listOf(baseApk.absolutePath, featureSplit.absolutePath).joinToString(File.pathSeparator),
+            plan.dexPath,
+        )
+        // Resources merge ALL splits (base + feature + zh + xxhdpi + abi splits)
+        assertEquals(
+            listOf(
+                baseApk.absolutePath,
+                featureSplit.absolutePath,
+                arm64Split.absolutePath,
+                zhSplit.absolutePath,
+                xxhdpiSplit.absolutePath,
+                arm32OnlySplit.absolutePath,
+            ),
+            plan.resourceApkPaths,
+        )
+        // Native libs include nativeLibraryDir + arm64-v8a-bearing APKs only (never armeabi-v7a-only split)
+        assertEquals(
+            listOf(
+                "/data/app/com.example.splitapp/lib/arm64",
+                "${featureSplit.absolutePath}!/lib/arm64-v8a",
+                "${arm64Split.absolutePath}!/lib/arm64-v8a",
+            ),
+            plan.nativeLibrarySearchPaths,
+        )
+        assertEquals(
+            plan.nativeLibrarySearchPaths.joinToString(File.pathSeparator),
+            plan.nativeLibrarySearchPath,
+        )
+
+        // Abstract (non-existent on JVM host) paths still resolve gracefully including all APKs
+        val virtualInfo = SourceAppRuntimeInfo(
+            packageName = "com.example.virtual",
+            versionCode = 1L,
+            baseApkPath = "/data/app/com.example.virtual/base.apk",
+            splitApkPaths = listOf("/data/app/com.example.virtual/split_config.arm64_v8a.apk"),
+            nativeLibraryDir = "/data/app/com.example.virtual/lib/arm64",
+        )
+        val virtualPlan = StubRuntime.resolveSourceApkLoadPlan(virtualInfo)
+        assertEquals(
+            listOf("/data/app/com.example.virtual/base.apk", "/data/app/com.example.virtual/split_config.arm64_v8a.apk"),
+            virtualPlan.codeApkPaths,
+        )
+        assertEquals(
+            listOf(
+                "/data/app/com.example.virtual/lib/arm64",
+                "/data/app/com.example.virtual/base.apk!/lib/arm64-v8a",
+                "/data/app/com.example.virtual/split_config.arm64_v8a.apk!/lib/arm64-v8a",
+            ),
+            virtualPlan.nativeLibrarySearchPaths,
+        )
+    }
+
+    private fun createDummyApk(name: String, entries: List<String>): File {
+        val file = tempFolder.newFile(name)
+        ZipOutputStream(file.outputStream()).use { zos ->
+            for (entry in entries) {
+                zos.putNextEntry(ZipEntry(entry))
+                zos.write(byteArrayOf(0x01, 0x02, 0x03))
+                zos.closeEntry()
+            }
+        }
+        return file
     }
 }

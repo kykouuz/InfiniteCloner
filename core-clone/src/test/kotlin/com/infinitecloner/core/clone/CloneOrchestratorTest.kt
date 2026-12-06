@@ -333,6 +333,153 @@ class CloneOrchestratorTest {
         }
     }
 
+    @Test
+    fun generatesUniqueFormatCompliantVirtualDeviceProfilesForEachCloneSlotAndEmbedsInSeed() {
+        val sportWorldApk = createDummyApk(
+            "sport_world.apk",
+            entries = listOf("classes.dex", "lib/arm64-v8a/libnesec.so", "lib/arm64-v8a/libflutter.so"),
+        )
+        val stubFixture = loadStubTemplateFixture()
+        val fakeGateway = FakeClonePlatformGateway(
+            apps = listOf(
+                InstalledSourceApp(
+                    packageName = "com.zjwh.android_wh_physicalfitness",
+                    displayName = "运动世界",
+                    versionName = "7.3.70",
+                    versionCode = 401L,
+                    baseApkPath = sportWorldApk,
+                ),
+            ),
+        )
+
+        val orchestrator = CloneOrchestrator(
+            platformGateway = fakeGateway,
+            storageDir = tempFolder.newFolder("virtual_profile_storage"),
+            stubTemplateApkProvider = { stubFixture },
+        )
+
+        val slot1 = orchestrator.createClone("com.zjwh.android_wh_physicalfitness", slotNumber = 1)
+        val slot2 = orchestrator.createClone("com.zjwh.android_wh_physicalfitness", slotNumber = 2)
+        val slot3 = orchestrator.createClone("com.zjwh.android_wh_physicalfitness", slotNumber = 3)
+
+        val profiles = listOf(slot1.virtualDeviceProfile, slot2.virtualDeviceProfile, slot3.virtualDeviceProfile)
+        for (profile in profiles) {
+            assertTrue(
+                "ANDROID_ID must be 16-char lowercase hex, got ${profile.androidId}",
+                profile.androidId.matches(Regex("^[0-9a-f]{16}$")),
+            )
+            assertNotEquals("0000000000000000", profile.androidId)
+            assertTrue(
+                "vivo OAID must be 64-char lowercase hex, got ${profile.oaid}",
+                profile.oaid.matches(Regex("^[0-9a-f]{64}$")),
+            )
+            assertNotEquals("0".repeat(64), profile.oaid)
+            assertTrue(
+                "vivo VAID must be 64-char lowercase hex, got ${profile.vaid}",
+                profile.vaid.matches(Regex("^[0-9a-f]{64}$")),
+            )
+            assertTrue(
+                "vivo AAID must be 64-char lowercase hex, got ${profile.aaid}",
+                profile.aaid.matches(Regex("^[0-9a-f]{64}$")),
+            )
+            assertTrue(
+                "hardwareSerial must be 15-char uppercase alphanumeric, got ${profile.hardwareSerial}",
+                profile.hardwareSerial.matches(Regex("^[0-9A-Z]{15}$")),
+            )
+        }
+
+        // Strict uniqueness across slots
+        assertEquals(3, profiles.map { it.androidId }.toSet().size)
+        assertEquals(3, profiles.map { it.oaid }.toSet().size)
+        assertEquals(3, profiles.map { it.vaid }.toSet().size)
+        assertEquals(3, profiles.map { it.aaid }.toSet().size)
+        assertEquals(3, profiles.map { it.hardwareSerial }.toSet().size)
+
+        // Embedded autonomously in each clone APK's assets/ic_clone_seed.json
+        for (clone in listOf(slot1, slot2, slot3)) {
+            ZipFile(clone.apkFile).use { zip ->
+                val seedJson = zip.getInputStream(zip.getEntry("assets/ic_clone_seed.json"))
+                    .bufferedReader(Charsets.UTF_8)
+                    .readText()
+                assertTrue(seedJson.contains("\"virtualAndroidId\":\"${clone.virtualDeviceProfile.androidId}\""))
+                assertTrue(seedJson.contains("\"virtualOaid\":\"${clone.virtualDeviceProfile.oaid}\""))
+                assertTrue(seedJson.contains("\"virtualVaid\":\"${clone.virtualDeviceProfile.vaid}\""))
+                assertTrue(seedJson.contains("\"virtualAaid\":\"${clone.virtualDeviceProfile.aaid}\""))
+                assertTrue(seedJson.contains("\"virtualHardwareSerial\":\"${clone.virtualDeviceProfile.hardwareSerial}\""))
+            }
+        }
+    }
+
+    @Test
+    fun supportsSplitApkSourceAppsWithArm64SplitsAndBlocks32BitOnlySplitApps() {
+        val compatBase = createDummyApk("split_compat_base.apk", entries = listOf("classes.dex", "resources.arsc"))
+        val compatArm64 = createDummyApk("split_config.arm64_v8a.apk", entries = listOf("lib/arm64-v8a/libengine.so"))
+        val compatZh = createDummyApk("split_config.zh.apk", entries = listOf("resources.arsc"))
+        val compatDpi = createDummyApk("split_config.xxhdpi.apk", entries = listOf("resources.arsc"))
+        val compatFeature = createDummyApk(
+            "split_feature_nav.apk",
+            entries = listOf("classes.dex", "resources.arsc", "lib/arm64-v8a/libnav.so"),
+        )
+
+        val legacyBase = createDummyApk("split_legacy_base.apk", entries = listOf("classes.dex", "resources.arsc"))
+        val legacyArm32 = createDummyApk("split_config.armeabi_v7a.apk", entries = listOf("lib/armeabi-v7a/liblegacy.so"))
+
+        val stubFixture = loadStubTemplateFixture()
+        val fakeGateway = FakeClonePlatformGateway(
+            apps = listOf(
+                InstalledSourceApp(
+                    packageName = "com.example.splitmodern",
+                    displayName = "SplitModern",
+                    versionName = "4.2.0",
+                    versionCode = 420L,
+                    baseApkPath = compatBase,
+                    splitApkPaths = listOf(compatArm64, compatZh, compatDpi, compatFeature),
+                ),
+                InstalledSourceApp(
+                    packageName = "com.example.splitlegacy32",
+                    displayName = "SplitLegacy32",
+                    versionName = "1.0.0",
+                    versionCode = 10L,
+                    baseApkPath = legacyBase,
+                    splitApkPaths = listOf(legacyArm32),
+                ),
+            ),
+        )
+
+        val orchestrator = CloneOrchestrator(
+            platformGateway = fakeGateway,
+            storageDir = tempFolder.newFolder("split_apk_storage"),
+            stubTemplateApkProvider = { stubFixture },
+        )
+
+        val catalog = orchestrator.listSourceApps()
+        val modern = catalog.single { it.packageName == "com.example.splitmodern" }
+        assertEquals(AbiCompatibility.COMPATIBLE, modern.abiCompatibility)
+        assertTrue(modern.canCreateClone)
+        assertEquals(4, modern.splitApkCount)
+
+        val legacy = catalog.single { it.packageName == "com.example.splitlegacy32" }
+        assertEquals(AbiCompatibility.INCOMPATIBLE_32BIT_ONLY, legacy.abiCompatibility)
+        assertFalse(legacy.canCreateClone)
+        assertEquals(1, legacy.splitApkCount)
+
+        val created = orchestrator.createClone("com.example.splitmodern", slotNumber = 1)
+        assertTrue(created.apkFile.isFile)
+        val verifyResult = ApkVerifier.Builder(created.apkFile)
+            .setMinCheckedPlatformVersion(24)
+            .setMaxCheckedPlatformVersion(35)
+            .build()
+            .verify()
+        assertTrue("Split clone APK signature must verify: ${verifyResult.errors}", verifyResult.isVerified)
+
+        try {
+            orchestrator.createClone("com.example.splitlegacy32", slotNumber = 1)
+            fail("Expected IncompatibleSourceAppException for 32-bit-only Split APK source app")
+        } catch (expected: IncompatibleSourceAppException) {
+            assertEquals("com.example.splitlegacy32", expected.packageName)
+        }
+    }
+
     private fun loadStubTemplateFixture(): File {
         val stream = requireNotNull(
             javaClass.classLoader.getResourceAsStream("fixtures/stub-template-fixture.apk"),

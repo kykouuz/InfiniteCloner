@@ -3,6 +3,22 @@ package com.infinitecloner.core.runtime
 object CloneSeedCodec {
     fun decode(json: String): CloneSeed {
         val fields = parseFlatJsonObject(json)
+        val androidId = fields["virtualAndroidId"]
+        val oaid = fields["virtualOaid"]
+        val vaid = fields["virtualVaid"]
+        val aaid = fields["virtualAaid"]
+        val hardwareSerial = fields["virtualHardwareSerial"]
+        val profile = if (!androidId.isNullOrBlank() && !oaid.isNullOrBlank()) {
+            VirtualDeviceProfile(
+                androidId = androidId,
+                oaid = oaid,
+                vaid = vaid?.takeIf { it.isNotBlank() } ?: oaid,
+                aaid = aaid?.takeIf { it.isNotBlank() } ?: oaid,
+                hardwareSerial = hardwareSerial?.takeIf { it.isNotBlank() } ?: "000000000000000",
+            )
+        } else {
+            null
+        }
         return CloneSeed(
             seedVersion = fields["seedVersion"]?.toIntOrNull() ?: 1,
             targetPackageName = requireNotNull(fields["targetPackageName"]) { "Seed missing targetPackageName" },
@@ -12,6 +28,7 @@ object CloneSeedCodec {
             slotNumber = fields["slotNumber"]?.toIntOrNull() ?: 1,
             sourceVersionCode = fields["sourceVersionCode"]?.toLongOrNull() ?: 0L,
             createdAtEpochMs = fields["createdAtEpochMs"]?.toLongOrNull() ?: 0L,
+            virtualDeviceProfile = profile,
         )
     }
 
@@ -25,6 +42,13 @@ object CloneSeedCodec {
         append("\"slotNumber\":").append(seed.slotNumber).append(',')
         append("\"sourceVersionCode\":").append(seed.sourceVersionCode).append(',')
         append("\"createdAtEpochMs\":").append(seed.createdAtEpochMs)
+        seed.virtualDeviceProfile?.let { profile ->
+            append(",\"virtualAndroidId\":\"").append(escape(profile.androidId)).append('"')
+            append(",\"virtualOaid\":\"").append(escape(profile.oaid)).append('"')
+            append(",\"virtualVaid\":\"").append(escape(profile.vaid)).append('"')
+            append(",\"virtualAaid\":\"").append(escape(profile.aaid)).append('"')
+            append(",\"virtualHardwareSerial\":\"").append(escape(profile.hardwareSerial)).append('"')
+        }
         append('}')
     }
 

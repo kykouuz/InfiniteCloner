@@ -109,6 +109,49 @@ object StubRuntime {
         return DualFaceIdentityPolicy.resolveProviderAuthority(authority, ownedSourceAuthorities, context)
     }
 
+    fun generateVirtualDeviceProfile(): VirtualDeviceProfile {
+        return VirtualDeviceProfileGenerator.generate()
+    }
+
+    fun resolveSettingsCall(
+        authority: String?,
+        method: String?,
+        key: String?,
+        profile: VirtualDeviceProfile,
+    ): DeviceIdentifierDecision {
+        return DeviceIdentifierPolicy.resolveSettingsCall(authority, method, key, profile)
+    }
+
+    fun resolveDeviceIdentifierQuery(
+        authority: String?,
+        path: String?,
+        selection: String?,
+        selectionArgs: List<String>?,
+        projection: List<String>?,
+        profile: VirtualDeviceProfile,
+    ): DeviceIdentifierCursorDecision {
+        return DeviceIdentifierPolicy.resolveDeviceIdentifierQuery(
+            authority = authority,
+            path = path,
+            selection = selection,
+            selectionArgs = selectionArgs,
+            projection = projection,
+            profile = profile,
+        )
+    }
+
+    fun resolveDeviceIdentifierServiceCall(
+        serviceInterface: String,
+        methodName: String,
+        profile: VirtualDeviceProfile,
+    ): DeviceIdentifierDecision {
+        return DeviceIdentifierPolicy.resolveDeviceIdentifierServiceCall(serviceInterface, methodName, profile)
+    }
+
+    fun resolveSourceApkLoadPlan(sourceInfo: SourceAppRuntimeInfo): SourceApkLoadPlan {
+        return SourceApkLoadPlanner.resolve(sourceInfo)
+    }
+
     private fun loadOrPersistSeed(seedJson: String?, stateFile: File): CloneSeed? {
         val assetSeed = seedJson?.takeIf { it.isNotBlank() }?.let { CloneSeedCodec.decode(it) }
         val persistedSeed = if (stateFile.isFile) {
@@ -117,14 +160,33 @@ object StubRuntime {
             null
         }
 
-        val activeSeed = when {
-            assetSeed != null && (persistedSeed == null || assetSeed.seedVersion >= persistedSeed.seedVersion) -> {
-                stateFile.writeText(CloneSeedCodec.encode(assetSeed), Charsets.UTF_8)
-                assetSeed
+        val resolvedSeed = when {
+            assetSeed != null && (persistedSeed == null || assetSeed.seedVersion > persistedSeed.seedVersion) -> {
+                val withProfile = ensureProfile(assetSeed)
+                stateFile.writeText(CloneSeedCodec.encode(withProfile), Charsets.UTF_8)
+                withProfile
             }
-            persistedSeed != null -> persistedSeed
+            persistedSeed != null -> {
+                if (persistedSeed.virtualDeviceProfile != null) {
+                    persistedSeed
+                } else {
+                    val backfilled = persistedSeed.copy(
+                        virtualDeviceProfile = assetSeed?.virtualDeviceProfile ?: generateVirtualDeviceProfile(),
+                    )
+                    stateFile.writeText(CloneSeedCodec.encode(backfilled), Charsets.UTF_8)
+                    backfilled
+                }
+            }
             else -> null
         }
-        return activeSeed
+        return resolvedSeed
+    }
+
+    private fun ensureProfile(seed: CloneSeed): CloneSeed {
+        return if (seed.virtualDeviceProfile != null) {
+            seed
+        } else {
+            seed.copy(virtualDeviceProfile = generateVirtualDeviceProfile())
+        }
     }
 }

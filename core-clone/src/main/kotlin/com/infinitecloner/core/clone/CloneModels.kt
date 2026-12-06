@@ -1,5 +1,6 @@
 package com.infinitecloner.core.clone
 
+import com.infinitecloner.core.runtime.VirtualDeviceProfile
 import java.io.File
 
 enum class AbiCompatibility {
@@ -27,7 +28,11 @@ data class SourceAppCatalogItem(
     val abiCompatibility: AbiCompatibility,
     val incompatibilityReason: String? = null,
     val canCreateClone: Boolean = abiCompatibility == AbiCompatibility.COMPATIBLE,
-)
+    val splitApkCount: Int = 0,
+) {
+    val isSplitApk: Boolean
+        get() = splitApkCount > 0
+}
 
 data class CloneCreationResult(
     val sourcePackageName: String,
@@ -37,6 +42,7 @@ data class CloneCreationResult(
     val apkFile: File,
     val signingCertificateSha256: String,
     val installDispatched: Boolean,
+    val virtualDeviceProfile: VirtualDeviceProfile,
 )
 
 class IncompatibleSourceAppException(

@@ -8,6 +8,7 @@ import android.content.pm.ProviderInfo
 import com.infinitecloner.core.runtime.BootstrapDecision
 import com.infinitecloner.core.runtime.CloneIdentityContext
 import com.infinitecloner.core.runtime.CloneStoragePolicyContext
+import com.infinitecloner.core.runtime.VirtualDeviceProfile
 
 internal object StubRuntimeSession {
     @Volatile
@@ -54,6 +55,9 @@ internal object StubRuntimeSession {
 
     @Volatile
     var identityContext: CloneIdentityContext? = null
+
+    @Volatile
+    var virtualDeviceProfile: VirtualDeviceProfile? = null
 
     fun activeClassLoader(): ClassLoader? {
         val fromLoadedApk = loadedApk?.let {

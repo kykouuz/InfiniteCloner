@@ -12,15 +12,18 @@ import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.content.pm.ProviderInfo
 import android.content.res.Resources
+import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Process
+import android.provider.Settings
 import android.util.Log
 import com.infinitecloner.core.runtime.BootstrapDecision
 import com.infinitecloner.core.runtime.CloneIdentityContext
 import com.infinitecloner.core.runtime.CloneStoragePolicyContext
 import com.infinitecloner.core.runtime.SourceAppRuntimeInfo
 import com.infinitecloner.core.runtime.StubRuntime
+import com.infinitecloner.core.runtime.VirtualDeviceProfile
 import org.lsposed.hiddenapibypass.HiddenApiBypass
 import java.io.File
 import java.lang.ref.WeakReference
@@ -60,8 +63,10 @@ class StubApplication : Application() {
 
         if (decision is BootstrapDecision.LaunchSourceApp) {
             StubRuntimeSession.targetPackageName = decision.seed.targetPackageName
+            val virtualProfile = decision.seed.virtualDeviceProfile ?: StubRuntime.generateVirtualDeviceProfile()
+            StubRuntimeSession.virtualDeviceProfile = virtualProfile
             try {
-                prepareSourceRuntimeEnvironment(base, decision.sourceInfo)
+                prepareSourceRuntimeEnvironment(base, decision.sourceInfo, virtualProfile)
             } catch (t: Throwable) {
                 Log.e(TAG, "Failed preparing dynamic source runtime", t)
                 StubRuntimeSession.decision = recordStartupFailure(
@@ -95,6 +100,11 @@ class StubApplication : Application() {
                     title = "源应用初始化异常",
                     throwable = t,
                 )
+            }
+        }
+        if (StubRuntimeSession.decision is BootstrapDecision.LaunchSourceApp) {
+            StubRuntimeSession.virtualDeviceProfile?.let { profile ->
+                verifyVirtualDeviceProfileActive(profile)
             }
         }
     }
@@ -192,11 +202,18 @@ class StubApplication : Application() {
             null
         }
 
+        val splitNames = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            appInfo.splitNames?.toList().orEmpty()
+        } else {
+            emptyList()
+        }
+
         return SourceAppRuntimeInfo(
             packageName = targetPackageName,
             versionCode = pkgInfo.longVersionCode,
             baseApkPath = appInfo.sourceDir,
             splitApkPaths = appInfo.splitSourceDirs?.toList().orEmpty(),
+            splitNames = splitNames,
             nativeLibraryDir = appInfo.nativeLibraryDir,
             applicationClassName = appInfo.className,
             appComponentFactory = factoryName,
@@ -207,7 +224,11 @@ class StubApplication : Application() {
 
     @Suppress("UNCHECKED_CAST")
     @SuppressLint("PrivateApi")
-    private fun prepareSourceRuntimeEnvironment(base: Context, sourceInfo: SourceAppRuntimeInfo) {
+    private fun prepareSourceRuntimeEnvironment(
+        base: Context,
+        sourceInfo: SourceAppRuntimeInfo,
+        virtualDeviceProfile: VirtualDeviceProfile,
+    ) {
         val clonePkg = StubRuntimeSession.clonePackageName
         val sourcePkg = sourceInfo.packageName
         val cloneUid = Process.myUid()
@@ -248,27 +269,27 @@ class StubApplication : Application() {
             base = base,
             identity = identityContext,
             storageContext = storageContext,
+            virtualDeviceProfile = virtualDeviceProfile,
             genuineSourcePackageInfo = sourcePkgInfo,
             cloneBaseAppInfo = cloneBaseAppInfo,
         )
 
-        // (d) Build ClassLoader & Resources targeting unmodified genuine source APK (+ splits)
-        val apkList = buildList {
-            add(sourceInfo.baseApkPath)
-            addAll(sourceInfo.splitApkPaths)
-        }
-        val allApkPaths = apkList.joinToString(File.pathSeparator)
-        val librarySearchPaths = buildList {
-            sourceInfo.nativeLibraryDir?.takeIf { it.isNotBlank() }?.let { add(it) }
-            apkList.forEach { apkPath -> add("$apkPath!/lib/arm64-v8a") }
-        }.joinToString(File.pathSeparator)
+        // (d) Build ClassLoader & Resources targeting unmodified genuine source APK (+ Split APKs)
+        val loadPlan = StubRuntime.resolveSourceApkLoadPlan(sourceInfo)
+        val splitDirsArray = loadPlan.splitApkPaths.toTypedArray().takeIf { it.isNotEmpty() }
+        val splitNamesArray = sourceInfo.splitNames.toTypedArray().takeIf { it.isNotEmpty() }
+        Log.i(
+            TAG,
+            "Resolved source APK load plan for $sourcePkg: codeApks=${loadPlan.codeApkPaths.size}, " +
+                "resApks=${loadPlan.resourceApkPaths.size}, libPaths=${loadPlan.nativeLibrarySearchPaths.size}",
+        )
 
         val stubClassLoader = base.classLoader
         StubRuntimeSession.stubClassLoader = stubClassLoader
         val bootClassLoader = ClassLoader.getSystemClassLoader().parent ?: stubClassLoader.parent!!
         var activeClassLoader: ClassLoader = CloneClassLoader(
-            sourceDexPath = allApkPaths,
-            sourceLibrarySearchPath = librarySearchPaths,
+            sourceDexPath = loadPlan.dexPath,
+            sourceLibrarySearchPath = loadPlan.nativeLibrarySearchPath,
             stubClassLoader = stubClassLoader,
             bootClassLoader = bootClassLoader,
         )
@@ -287,10 +308,17 @@ class StubApplication : Application() {
         val loadedAppInfo = AndroidReflection.getFieldValue(loadedApk, "mApplicationInfo") as ApplicationInfo
         val genuineAppInfo = sourcePkgInfo.applicationInfo!!
         loadedAppInfo.packageName = sourcePkg
-        loadedAppInfo.sourceDir = sourceInfo.baseApkPath
-        loadedAppInfo.publicSourceDir = sourceInfo.baseApkPath
-        loadedAppInfo.splitSourceDirs = sourceInfo.splitApkPaths.toTypedArray().takeIf { it.isNotEmpty() }
-        loadedAppInfo.splitPublicSourceDirs = loadedAppInfo.splitSourceDirs
+        loadedAppInfo.processName = sourcePkg
+        if (!sourceInfo.applicationClassName.isNullOrBlank()) {
+            loadedAppInfo.className = sourceInfo.applicationClassName
+        }
+        loadedAppInfo.sourceDir = loadPlan.baseApkPath
+        loadedAppInfo.publicSourceDir = loadPlan.baseApkPath
+        loadedAppInfo.splitSourceDirs = splitDirsArray
+        loadedAppInfo.splitPublicSourceDirs = splitDirsArray
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            loadedAppInfo.splitNames = splitNamesArray
+        }
         if (!sourceInfo.nativeLibraryDir.isNullOrBlank()) {
             loadedAppInfo.nativeLibraryDir = sourceInfo.nativeLibraryDir
         }
@@ -310,19 +338,26 @@ class StubApplication : Application() {
             mPackages[sourcePkg] = WeakReference(loadedApk)
         }
 
-        // Patch ActivityThread.mBoundApplication.appInfo so framework reads consistent source package/paths
+        // Patch ActivityThread.mBoundApplication.appInfo & processName so framework & packers see consistent source identity
         val boundApp = AndroidReflection.getFieldValue(currentActivityThread, "mBoundApplication")
         if (boundApp != null) {
             AndroidReflection.setFieldValue(boundApp, "appInfo", loadedAppInfo)
+            AndroidReflection.setFieldValue(boundApp, "processName", sourcePkg)
         }
 
         // Patch LoadedApk ClassLoader
         AndroidReflection.setFieldValue(loadedApk, "mClassLoader", activeClassLoader)
         AndroidReflection.setFieldValue(loadedApk, "mDefaultClassLoader", activeClassLoader)
 
-        // Patch LoadedApk Resources to point to unmodified genuine source APK (+ splits)
-        AndroidReflection.setFieldValue(loadedApk, "mResDir", sourceInfo.baseApkPath)
-        AndroidReflection.setFieldValue(loadedApk, "mSplitResDirs", loadedAppInfo.splitSourceDirs)
+        // Patch LoadedApk APK & Split APK paths + Resources so all base & split resources merge cleanly
+        AndroidReflection.setFieldValue(loadedApk, "mAppDir", loadPlan.baseApkPath)
+        AndroidReflection.setFieldValue(loadedApk, "mResDir", loadPlan.baseApkPath)
+        AndroidReflection.setFieldValue(loadedApk, "mSplitAppDirs", splitDirsArray)
+        AndroidReflection.setFieldValue(loadedApk, "mSplitResDirs", splitDirsArray)
+        AndroidReflection.setFieldValue(loadedApk, "mSplitNames", splitNamesArray)
+        if (!sourceInfo.nativeLibraryDir.isNullOrBlank()) {
+            AndroidReflection.setFieldValue(loadedApk, "mLibDir", sourceInfo.nativeLibraryDir)
+        }
         AndroidReflection.setFieldValue(loadedApk, "mResources", null)
 
         val getResourcesMethod = AndroidReflection.findMethod(loadedApk.javaClass, "getResources")
@@ -399,11 +434,22 @@ class StubApplication : Application() {
             .invoke(null)!!
         val loadedApk = AndroidReflection.getFieldValue(base, "mPackageInfo")
 
-        // Step 1: Call Application.attach(base) -> triggers iJiami s.h.e.l.l.S.attachBaseContext()
-        // which loads libexec.so and decrypts real DEX classes into LoadedApk.mClassLoader.
+        // Remove StubApplication from ActivityThread & set outerContext before source attachBaseContext
+        // so commercial packers (e.g. YiDun / iJiami) never observe StubApplication in ActivityThread state.
+        AndroidReflection.findMethod(base.javaClass, "setOuterContext", Context::class.java)
+            ?.invoke(base, realApp)
+        AndroidReflection.setFieldValue(loadedApk, "mApplication", null)
+        AndroidReflection.setFieldValue(currentActivityThread, "mInitialApplication", null)
+        val allApps = AndroidReflection.getFieldValue(currentActivityThread, "mAllApplications") as? MutableList<Application>
+        allApps?.remove(this)
+
+        // Step 1: Call Application.attach(base) -> triggers packer attachBaseContext()
+        // which loads native unpacker (.so) and decrypts real DEX classes into LoadedApk.mClassLoader.
+        Log.i(TAG, "Invoking source Application.attach($appClassName)")
         val attachMethod = AndroidReflection.findMethod(Application::class.java, "attach", Context::class.java)
             ?: error("Application.attach(Context) not found")
         attachMethod.invoke(realApp, base)
+        Log.i(TAG, "Source Application.attach($appClassName) completed")
 
         // Refresh active ClassLoader in case packer replaced LoadedApk.mClassLoader during attachBaseContext
         StubRuntimeSession.activeClassLoader()?.let { refreshedCl ->
@@ -412,26 +458,62 @@ class StubApplication : Application() {
         }
 
         // Step 2: Register realApp in LoadedApk & ActivityThread before ContentProviders & onCreate()
-        AndroidReflection.setFieldValue(loadedApk, "mApplication", realApp)
-        AndroidReflection.setFieldValue(currentActivityThread, "mInitialApplication", realApp)
+        // Preserve any Application replacement already performed by the packer (e.g. YiDun MyJni.ra)
+        val existingLoadedApp = AndroidReflection.getFieldValue(loadedApk, "mApplication") as? Application
+        val effectiveApp = existingLoadedApp ?: realApp
+        AndroidReflection.setFieldValue(loadedApk, "mApplication", effectiveApp)
+        val existingInitialApp = AndroidReflection.getFieldValue(currentActivityThread, "mInitialApplication") as? Application
+        if (existingInitialApp == null || existingInitialApp === this) {
+            AndroidReflection.setFieldValue(currentActivityThread, "mInitialApplication", effectiveApp)
+        }
         AndroidReflection.findMethod(base.javaClass, "setOuterContext", Context::class.java)
-            ?.invoke(base, realApp)
+            ?.invoke(base, effectiveApp)
 
-        val allApps = AndroidReflection.getFieldValue(currentActivityThread, "mAllApplications") as? MutableList<Application>
         if (allApps != null) {
             allApps.remove(this)
-            if (realApp !in allApps) allApps.add(realApp)
+            if (effectiveApp !in allApps) allApps.add(effectiveApp)
         }
 
         // Step 3: Initialize in-process source ContentProviders (e.g. androidx.startup.InitializationProvider)
         installInProcessSourceProviders(base)
 
-        // Step 4: Invoke realApp.onCreate() (for iJiami s.h.e.l.l.S, this delegates to decrypted real Application.onCreate())
+        // Step 4: Invoke realApp.onCreate() (for packers like iJiami/YiDun, delegates to decrypted real Application.onCreate())
+        Log.i(TAG, "Invoking source Application.onCreate($appClassName)")
         realApp.onCreate()
+        Log.i(TAG, "Source Application.onCreate($appClassName) completed")
 
         // Capture final mInitialApplication (packer may have replaced itself with decrypted Application)
         val finalApp = AndroidReflection.getFieldValue(currentActivityThread, "mInitialApplication") as? Application
         StubRuntimeSession.sourceApplication = finalApp ?: realApp
+    }
+
+    private fun verifyVirtualDeviceProfileActive(profile: VirtualDeviceProfile) {
+        val observedAndroidId = runCatching {
+            Settings.Secure.getString(contentResolver, Settings.Secure.ANDROID_ID)
+        }.getOrNull()
+        val observedOaid = runCatching {
+            contentResolver.query(
+                Uri.parse("content://com.vivo.vms.IdProvider/IdentifierId/OAID"),
+                null,
+                null,
+                null,
+                null,
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex("value")
+                    if (idx >= 0) cursor.getString(idx) else null
+                } else {
+                    null
+                }
+            }
+        }.getOrNull()
+        Log.i(
+            TAG,
+            "VirtualDeviceProfile active: androidIdMatch=${observedAndroidId == profile.androidId} " +
+                "androidIdPrefix=${observedAndroidId?.take(4)} " +
+                "oaidMatch=${observedOaid == profile.oaid} " +
+                "oaidPrefix=${observedOaid?.take(8)}",
+        )
     }
 
     private fun installInProcessSourceProviders(base: Context) {
