@@ -43,29 +43,33 @@ internal data class SigningMaterial(
 internal class DeviceSigningKeyStore(
     private val signingDir: File,
 ) {
+    private data class CachedSigningMaterial(
+        val generation: Long,
+        val material: SigningMaterial,
+    )
+
     private val keyStoreFile: File = File(signingDir, KEYSTORE_FILE_NAME)
     private val secretFile: File = File(signingDir, SECRET_FILE_NAME)
     private val dirKey: String = runCatching { signingDir.canonicalPath }.getOrDefault(signingDir.absolutePath)
 
     @Volatile
-    private var cached: SigningMaterial? = null
-
-    @Volatile
-    private var cachedGeneration: Long = -1L
+    private var cachedEntry: CachedSigningMaterial? = null
 
     fun getOrCreate(): SigningMaterial {
         val currentGen = generationFor(dirKey).get()
-        cached?.takeIf { cachedGeneration == currentGen }?.let { return it }
+        cachedEntry?.takeIf { it.generation == currentGen }?.let { return it.material }
         synchronized(dirLockFor(dirKey)) {
             val latestGen = generationFor(dirKey).get()
-            cached?.takeIf { cachedGeneration == latestGen }?.let { return it }
+            cachedEntry?.takeIf { it.generation == latestGen }?.let { return it.material }
             val loaded = if (keyStoreFile.isFile && secretFile.isFile) {
                 loadExisting(keyStoreFile, secretFile)
             } else {
                 generateAndPersist()
             }
-            cached = loaded
-            cachedGeneration = generationFor(dirKey).get()
+            cachedEntry = CachedSigningMaterial(
+                generation = generationFor(dirKey).get(),
+                material = loaded,
+            )
             return loaded
         }
     }
@@ -202,8 +206,7 @@ internal class DeviceSigningKeyStore(
             return try {
                 persistAtomically(restoredMaterial.privateKey, restoredMaterial.certificate)
                 val nextGen = generationFor(dirKey).incrementAndGet()
-                cached = restoredMaterial
-                cachedGeneration = nextGen
+                cachedEntry = CachedSigningMaterial(generation = nextGen, material = restoredMaterial)
                 SigningKeyImportResult(
                     succeeded = true,
                     previousSha256Fingerprint = current.sha256Fingerprint,
@@ -211,9 +214,11 @@ internal class DeviceSigningKeyStore(
                     keyChanged = current.sha256Fingerprint != restoredMaterial.sha256Fingerprint,
                 )
             } catch (err: Exception) {
-                // Ensure cached stays at the verified active key
-                cached = current
-                cachedGeneration = generationFor(dirKey).get()
+                // Ensure cachedEntry stays at the verified active key
+                cachedEntry = CachedSigningMaterial(
+                    generation = generationFor(dirKey).get(),
+                    material = current,
+                )
                 failedImport(
                     current = current,
                     errorCode = SigningKeyBackupError.STORAGE_ERROR,
@@ -434,17 +439,21 @@ internal class DeviceSigningKeyStore(
         val certDer = material.certificate.encoded
         val keyPkcs8 = material.privateKey.encoded
         val fpBytes = material.sha256Fingerprint.toByteArray(Charsets.UTF_8)
-        val baos = ByteArrayOutputStream(16 + certDer.size + keyPkcs8.size + fpBytes.size)
-        DataOutputStream(baos).use { dos ->
-            dos.write(PAYLOAD_MAGIC)
-            dos.writeInt(certDer.size)
-            dos.write(certDer)
-            dos.writeInt(keyPkcs8.size)
-            dos.write(keyPkcs8)
-            dos.writeInt(fpBytes.size)
-            dos.write(fpBytes)
+        return try {
+            val baos = ByteArrayOutputStream(16 + certDer.size + keyPkcs8.size + fpBytes.size)
+            DataOutputStream(baos).use { dos ->
+                dos.write(PAYLOAD_MAGIC)
+                dos.writeInt(certDer.size)
+                dos.write(certDer)
+                dos.writeInt(keyPkcs8.size)
+                dos.write(keyPkcs8)
+                dos.writeInt(fpBytes.size)
+                dos.write(fpBytes)
+            }
+            baos.toByteArray()
+        } finally {
+            keyPkcs8.fill(0)
         }
-        return baos.toByteArray()
     }
 
     private fun decodeAndVerifyKeyPayload(plaintext: ByteArray): SigningMaterial {
@@ -461,47 +470,51 @@ internal class DeviceSigningKeyStore(
         require(keyLen in 64..MAX_COMPONENT_BYTES) { "Invalid private key length: $keyLen" }
         val keyBytes = ByteArray(keyLen).also { dis.readFully(it) }
 
-        val fpLen = dis.readInt()
-        require(fpLen == 64) { "Invalid SHA-256 fingerprint length: $fpLen" }
-        val fpBytes = ByteArray(fpLen).also { dis.readFully(it) }
-        val expectedFp = String(fpBytes, Charsets.UTF_8)
+        return try {
+            val fpLen = dis.readInt()
+            require(fpLen == 64) { "Invalid SHA-256 fingerprint length: $fpLen" }
+            val fpBytes = ByteArray(fpLen).also { dis.readFully(it) }
+            val expectedFp = String(fpBytes, Charsets.UTF_8)
 
-        val cert = CertificateFactory.getInstance("X.509")
-            .generateCertificate(ByteArrayInputStream(certBytes)) as? X509Certificate
-            ?: error("Backup payload does not contain an X.509 certificate")
+            val cert = CertificateFactory.getInstance("X.509")
+                .generateCertificate(ByteArrayInputStream(certBytes)) as? X509Certificate
+                ?: error("Backup payload does not contain an X.509 certificate")
 
-        val keyAlgorithm = cert.publicKey.algorithm.ifBlank { "RSA" }
-        val privateKey = KeyFactory.getInstance(keyAlgorithm)
-            .generatePrivate(PKCS8EncodedKeySpec(keyBytes))
+            val keyAlgorithm = cert.publicKey.algorithm.ifBlank { "RSA" }
+            val privateKey = KeyFactory.getInstance(keyAlgorithm)
+                .generatePrivate(PKCS8EncodedKeySpec(keyBytes))
 
-        val actualFp = sha256Hex(cert.encoded)
-        require(actualFp.equals(expectedFp, ignoreCase = true)) {
-            "Certificate fingerprint mismatch inside backup payload"
+            val actualFp = sha256Hex(cert.encoded)
+            require(actualFp.equals(expectedFp, ignoreCase = true)) {
+                "Certificate fingerprint mismatch inside backup payload"
+            }
+
+            // Cryptographically verify that privateKey matches certificate.publicKey
+            val sigAlgorithm = when (keyAlgorithm.uppercase()) {
+                "EC" -> "SHA256withECDSA"
+                else -> "SHA256withRSA"
+            }
+            val challenge = ByteArray(32).also { SecureRandom().nextBytes(it) }
+            val signed = Signature.getInstance(sigAlgorithm).run {
+                initSign(privateKey)
+                update(challenge)
+                sign()
+            }
+            val verified = Signature.getInstance(sigAlgorithm).run {
+                initVerify(cert.publicKey)
+                update(challenge)
+                verify(signed)
+            }
+            require(verified) { "Private key does not match X.509 certificate public key" }
+
+            SigningMaterial(
+                privateKey = privateKey,
+                certificate = cert,
+                sha256Fingerprint = actualFp,
+            )
+        } finally {
+            keyBytes.fill(0)
         }
-
-        // Cryptographically verify that privateKey matches certificate.publicKey
-        val sigAlgorithm = when (keyAlgorithm.uppercase()) {
-            "EC" -> "SHA256withECDSA"
-            else -> "SHA256withRSA"
-        }
-        val challenge = ByteArray(32).also { SecureRandom().nextBytes(it) }
-        val signed = Signature.getInstance(sigAlgorithm).run {
-            initSign(privateKey)
-            update(challenge)
-            sign()
-        }
-        val verified = Signature.getInstance(sigAlgorithm).run {
-            initVerify(cert.publicKey)
-            update(challenge)
-            verify(signed)
-        }
-        require(verified) { "Private key does not match X.509 certificate public key" }
-
-        return SigningMaterial(
-            privateKey = privateKey,
-            certificate = cert,
-            sha256Fingerprint = actualFp,
-        )
     }
 
     private fun sha256Hex(bytes: ByteArray): String {

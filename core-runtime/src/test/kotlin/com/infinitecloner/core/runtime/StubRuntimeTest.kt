@@ -929,14 +929,20 @@ class StubRuntimeTest {
         assertEquals(null, StubRuntime.readLatestCrashSnapshot(privateDir))
 
         val rawText = """
-            {"account":"student","password":"MyPassword!99","accessToken":"tok_abc_12345","sessionId":"sess_98765","oaid":"aabbccdd11223344aabbccdd11223344"}
+            {"account":"student2026","username":"zhangsan","password":"My\"Escaped\"Pwd!99","accessToken":"tok_abc_12345","sessionId":"sess_98765","oaid":"aabbccdd11223344aabbccdd11223344"}
+            password="QuotedSecretPassword" token='SingleQuotedToken' userId=2026001234
             Authorization: Basic dXNlcjpwYXNzMTIz
             phone=13987654321 email=bob@campus.edu.cn
             signingCertificateSha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
         """.trimIndent()
 
         val sanitized = StubRuntime.sanitizeDiagnosticText(rawText)
-        assertFalse("Must redact JSON password", sanitized.contains("MyPassword!99"))
+        assertFalse("Must redact JSON account", sanitized.contains("student2026"))
+        assertFalse("Must redact JSON username", sanitized.contains("zhangsan"))
+        assertFalse("Must redact escaped-quote JSON password", sanitized.contains("Escaped"))
+        assertFalse("Must redact double-quoted key=value password", sanitized.contains("QuotedSecretPassword"))
+        assertFalse("Must redact single-quoted key=value token", sanitized.contains("SingleQuotedToken"))
+        assertFalse("Must redact userId", sanitized.contains("2026001234"))
         assertFalse("Must redact JSON accessToken", sanitized.contains("tok_abc_12345"))
         assertFalse("Must redact JSON sessionId", sanitized.contains("sess_98765"))
         assertFalse("Must redact JSON oaid", sanitized.contains("aabbccdd11223344aabbccdd11223344"))

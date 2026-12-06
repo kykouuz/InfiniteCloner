@@ -14,9 +14,11 @@ import android.os.Build
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import com.infinitecloner.core.clone.CloneCrashLogPayload
+import com.infinitecloner.core.clone.CloneCrashReadStatus
 import com.infinitecloner.core.clone.CloneOrchestrator
 import com.infinitecloner.core.clone.ClonePlatformGateway
 import com.infinitecloner.core.clone.InstalledSourceApp
+import com.infinitecloner.core.runtime.CloneDiagnosticsContract
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.security.MessageDigest
@@ -148,22 +150,61 @@ class AndroidPlatformGateway(
         return OriginOsSettingsNavigator.openCloneKeepAliveSettings(context, packageName)
     }
 
+    @Suppress("DEPRECATION")
     override fun readCloneCrashSummary(clonePackageName: String): CloneCrashLogPayload? {
         if (!clonePackageName.startsWith(CloneOrchestrator.CLONE_PACKAGE_PREFIX)) return null
-        return runCatching {
-            val uri = Uri.parse("content://$clonePackageName.bootstrap")
-            val bundle = context.contentResolver.call(uri, PROVIDER_METHOD_READ_LATEST_CRASH, null, null)
-                ?: return null
-            if (!bundle.getBoolean(PROVIDER_EXTRA_HAS_CRASH, false)) return null
-            val summary = bundle.getString(PROVIDER_EXTRA_SANITIZED_SUMMARY)
+
+        val pm = context.packageManager
+        val authority = "$clonePackageName${CloneDiagnosticsContract.AUTHORITY_SUFFIX}"
+        val providerInfo = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.resolveContentProvider(authority, PackageManager.ComponentInfoFlags.of(0L))
+            } else {
+                pm.resolveContentProvider(authority, 0)
+            }
+        }.getOrNull()
+        if (providerInfo == null || !providerInfo.exported) {
+            return CloneCrashLogPayload(status = CloneCrashReadStatus.LEGACY_UPGRADE_REQUIRED)
+        }
+
+        val appInfo = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getApplicationInfo(clonePackageName, PackageManager.ApplicationInfoFlags.of(0L))
+            } else {
+                pm.getApplicationInfo(clonePackageName, 0)
+            }
+        }.getOrNull()
+        if (appInfo != null && (appInfo.flags and ApplicationInfo.FLAG_STOPPED) != 0) {
+            // Never-launched or force-stopped clone: avoid waking a :diagnostics process unnecessarily
+            return CloneCrashLogPayload(status = CloneCrashReadStatus.NO_CRASH_RECORDED)
+        }
+
+        return try {
+            val uri = Uri.parse("content://$authority")
+            val bundle = context.contentResolver.call(
+                uri,
+                CloneDiagnosticsContract.METHOD_READ_LATEST_CRASH,
+                null,
+                null,
+            ) ?: return CloneCrashLogPayload(status = CloneCrashReadStatus.NO_CRASH_RECORDED)
+            if (!bundle.getBoolean(CloneDiagnosticsContract.EXTRA_HAS_CRASH, false)) {
+                return CloneCrashLogPayload(status = CloneCrashReadStatus.NO_CRASH_RECORDED)
+            }
+            val summary = bundle.getString(CloneDiagnosticsContract.EXTRA_SANITIZED_SUMMARY)
                 ?.takeIf { it.isNotBlank() }
-                ?: return null
-            val recordedAt = bundle.getLong(PROVIDER_EXTRA_RECORDED_AT_MS, 0L).takeIf { it > 0L }
+                ?: return CloneCrashLogPayload(status = CloneCrashReadStatus.NO_CRASH_RECORDED)
+            val recordedAt = bundle.getLong(CloneDiagnosticsContract.EXTRA_RECORDED_AT_MS, 0L)
+                .takeIf { it > 0L }
             CloneCrashLogPayload(
                 rawSummary = summary,
                 recordedAtEpochMs = recordedAt,
+                status = CloneCrashReadStatus.CRASH_FOUND,
             )
-        }.getOrNull()
+        } catch (_: SecurityException) {
+            CloneCrashLogPayload(status = CloneCrashReadStatus.LEGACY_UPGRADE_REQUIRED)
+        } catch (_: Exception) {
+            CloneCrashLogPayload(status = CloneCrashReadStatus.READ_FAILED)
+        }
     }
 
     private fun extractSigningCertSha256(pkgInfo: PackageInfo): String? {
@@ -272,10 +313,6 @@ class AndroidPlatformGateway(
     companion object {
         private const val ICON_RENDER_SIZE = 192
         private const val USER_INSTALL_TIMEOUT_SECONDS = 180L
-        private const val PROVIDER_METHOD_READ_LATEST_CRASH = "read_latest_crash"
-        private const val PROVIDER_EXTRA_HAS_CRASH = "has_crash"
-        private const val PROVIDER_EXTRA_SANITIZED_SUMMARY = "sanitized_summary"
-        private const val PROVIDER_EXTRA_RECORDED_AT_MS = "recorded_at_ms"
         private val requestCodeSeq = AtomicInteger(2000)
     }
 }

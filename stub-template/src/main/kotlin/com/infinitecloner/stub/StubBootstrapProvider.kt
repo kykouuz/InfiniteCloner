@@ -7,6 +7,7 @@ import android.net.Uri
 import android.os.Binder
 import android.os.Bundle
 import android.os.Process
+import com.infinitecloner.core.runtime.CloneDiagnosticsContract
 import com.infinitecloner.core.runtime.StubRuntime
 
 class StubBootstrapProvider : ContentProvider() {
@@ -16,16 +17,16 @@ class StubBootstrapProvider : ContentProvider() {
         val ctx = context ?: return null
         verifyCallerIsManager(ctx)
 
-        if (method != METHOD_READ_LATEST_CRASH) {
+        if (method != CloneDiagnosticsContract.METHOD_READ_LATEST_CRASH) {
             return null
         }
 
         val snapshot = StubRuntime.readLatestCrashSnapshot(ctx.filesDir)
         return Bundle().apply {
-            putBoolean(EXTRA_HAS_CRASH, snapshot != null)
+            putBoolean(CloneDiagnosticsContract.EXTRA_HAS_CRASH, snapshot != null)
             if (snapshot != null) {
-                putString(EXTRA_SANITIZED_SUMMARY, snapshot.sanitizedSummary)
-                putLong(EXTRA_RECORDED_AT_MS, snapshot.recordedAtEpochMs)
+                putString(CloneDiagnosticsContract.EXTRA_SANITIZED_SUMMARY, snapshot.sanitizedSummary)
+                putLong(CloneDiagnosticsContract.EXTRA_RECORDED_AT_MS, snapshot.recordedAtEpochMs)
             }
         }
     }
@@ -59,9 +60,5 @@ class StubBootstrapProvider : ContentProvider() {
 
     companion object {
         private const val MANAGER_PACKAGE_NAME = "com.infinitecloner.manager"
-        const val METHOD_READ_LATEST_CRASH = "read_latest_crash"
-        const val EXTRA_HAS_CRASH = "has_crash"
-        const val EXTRA_SANITIZED_SUMMARY = "sanitized_summary"
-        const val EXTRA_RECORDED_AT_MS = "recorded_at_ms"
     }
 }

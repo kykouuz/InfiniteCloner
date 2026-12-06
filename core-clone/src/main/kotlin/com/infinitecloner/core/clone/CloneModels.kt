@@ -296,9 +296,21 @@ data class SigningKeyCompatibilitySummary(
     val mismatchedSignatureClonePackages: List<String>,
 )
 
+enum class CloneCrashReadStatus {
+    CRASH_FOUND,
+    NO_CRASH_RECORDED,
+    LEGACY_UPGRADE_REQUIRED,
+    READ_FAILED,
+}
+
 data class CloneCrashLogPayload(
-    val rawSummary: String,
+    val rawSummary: String? = null,
     val recordedAtEpochMs: Long? = null,
+    val status: CloneCrashReadStatus = if (rawSummary.isNullOrBlank()) {
+        CloneCrashReadStatus.NO_CRASH_RECORDED
+    } else {
+        CloneCrashReadStatus.CRASH_FOUND
+    },
 )
 
 data class DiagnosticEnvironmentInfo(
@@ -321,6 +333,11 @@ data class CloneCrashDiagnosticItem(
     val signatureMatchesManager: Boolean?,
     val sanitizedCrashSummary: String?,
     val crashRecordedAtEpochMs: Long? = null,
+    val crashReadStatus: CloneCrashReadStatus = if (sanitizedCrashSummary != null) {
+        CloneCrashReadStatus.CRASH_FOUND
+    } else {
+        CloneCrashReadStatus.NO_CRASH_RECORDED
+    },
 )
 
 data class DiagnosticsReport(

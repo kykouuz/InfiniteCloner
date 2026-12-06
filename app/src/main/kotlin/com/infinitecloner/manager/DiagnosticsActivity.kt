@@ -14,6 +14,7 @@ import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
 import com.infinitecloner.core.clone.CloneCrashDiagnosticItem
+import com.infinitecloner.core.clone.CloneCrashReadStatus
 import com.infinitecloner.core.clone.CloneOrchestrator
 import com.infinitecloner.core.clone.DiagnosticEnvironmentInfo
 import com.infinitecloner.core.clone.DiagnosticsReport
@@ -23,7 +24,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -48,10 +48,8 @@ class DiagnosticsActivity : AppCompatActivity() {
         setContentView(R.layout.activity_diagnostics)
 
         shizukuInstaller = ShizukuApkInstaller(this)
-        orchestrator = CloneOrchestrator(
-            platformGateway = AndroidPlatformGateway(this),
-            storageDir = File(filesDir, "clone_store"),
-            stubTemplateApkProvider = { StubTemplateExtractor.extractToPrivateStorage(this) },
+        orchestrator = ManagerOrchestratorFactory.create(
+            context = this,
             privilegedInstaller = shizukuInstaller,
         )
 
@@ -127,12 +125,19 @@ class DiagnosticsActivity : AppCompatActivity() {
 
     private fun renderCrashCards(items: List<CloneCrashDiagnosticItem>) {
         layoutCrashCardsContainer.removeAllViews()
+        val legacyCount = items.count { it.crashReadStatus == CloneCrashReadStatus.LEGACY_UPGRADE_REQUIRED }
         val crashed = items.filter { it.sanitizedCrashSummary != null }
         if (crashed.isEmpty()) {
+            val legacyHint = if (legacyCount > 0) {
+                "\n• 另有 $legacyCount 个旧版分身实例尚未开启管理器诊断读取通道，在首页执行一次无损覆盖升级后即可自动汇总其崩溃摘要。"
+            } else {
+                ""
+            }
             val emptyView = TextView(this).apply {
                 text = "当前未读取到任何分身实例的启动/运行崩溃摘要。\n" +
                     "• 若某分身遇到加固或兼容性异常，系统会自动在分身私有目录保存脱敏摘要并在此汇总。\n" +
-                    "• 您仍可点击上方按钮一键复制完整环境与签名诊断信息用于排查。"
+                    "• 您仍可点击上方按钮一键复制完整环境与签名诊断信息用于排查。" +
+                    legacyHint
                 textSize = 12f
                 setTextColor(0xFF4B5563.toInt())
                 setBackgroundColor(0xFFF9FAFB.toInt())
@@ -142,6 +147,24 @@ class DiagnosticsActivity : AppCompatActivity() {
             }
             layoutCrashCardsContainer.addView(emptyView)
             return
+        }
+
+        if (legacyCount > 0) {
+            val legacyNotice = TextView(this).apply {
+                text = "提示：有 $legacyCount 个旧版分身实例需执行无损覆盖升级后方可自动读取崩溃摘要。"
+                textSize = 11f
+                setTextColor(0xFF92400E.toInt())
+                setBackgroundColor(0xFFFEF3C7.toInt())
+                val pad = dp(8)
+                setPadding(pad, pad, pad, pad)
+            }
+            layoutCrashCardsContainer.addView(
+                legacyNotice,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { bottomMargin = dp(8) },
+            )
         }
 
         val timeFormat = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault())

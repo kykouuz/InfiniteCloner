@@ -39,7 +39,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import rikka.shizuku.Shizuku
-import java.io.File
 
 class MainActivity : AppCompatActivity(), CloneGroupActions {
 
@@ -111,10 +110,8 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
         setContentView(R.layout.activity_main)
 
         shizukuInstaller = ShizukuApkInstaller(this)
-        orchestrator = CloneOrchestrator(
-            platformGateway = AndroidPlatformGateway(this),
-            storageDir = File(filesDir, "clone_store"),
-            stubTemplateApkProvider = { StubTemplateExtractor.extractToPrivateStorage(this) },
+        orchestrator = ManagerOrchestratorFactory.create(
+            context = this,
             privilegedInstaller = shizukuInstaller,
         )
 

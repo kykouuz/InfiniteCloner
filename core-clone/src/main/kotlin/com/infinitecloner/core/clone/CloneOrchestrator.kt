@@ -6,10 +6,6 @@ import com.infinitecloner.core.runtime.StubRuntime
 import com.infinitecloner.core.runtime.VirtualDeviceProfile
 import java.io.File
 import java.security.MessageDigest
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
-import java.util.TimeZone
 import java.util.zip.ZipFile
 
 class CloneOrchestrator(
@@ -35,172 +31,26 @@ class CloneOrchestrator(
         return result
     }
 
-    fun inspectSigningKeyCompatibility(): SigningKeyCompatibilitySummary {
-        val activeKey = signingKeySummary()
-        val allInstalled = platformGateway.listInstalledApps()
-        val installedClones = allInstalled.filter { it.packageName.startsWith(CLONE_PACKAGE_PREFIX) }
-        var matchingCount = 0
-        val mismatched = mutableListOf<String>()
-
-        for (clone in installedClones) {
-            val certFp = clone.signingCertificateSha256?.trim()?.lowercase()
-            if (certFp != null) {
-                if (certFp == activeKey.sha256Fingerprint.lowercase()) {
-                    matchingCount++
-                } else {
-                    mismatched += clone.packageName
-                }
-            }
-        }
-        return SigningKeyCompatibilitySummary(
-            activeKey = activeKey,
-            totalInstalledClones = installedClones.size,
-            matchingSignatureCloneCount = matchingCount,
-            mismatchedSignatureClonePackages = mismatched.sorted(),
+    fun inspectSigningKeyCompatibility(): SigningKeyCompatibilitySummary =
+        DiagnosticsReportBuilder.inspectSigningKeyCompatibility(
+            activeKey = signingKeySummary(),
+            allInstalled = platformGateway.listInstalledApps(),
         )
-    }
 
     fun collectDiagnosticsReport(
         environment: DiagnosticEnvironmentInfo,
         nowEpochMs: Long = System.currentTimeMillis(),
-    ): DiagnosticsReport {
-        val keySummary = signingKeySummary()
-        val shizukuStatus = currentShizukuStatus()
-        val allInstalled = platformGateway.listInstalledApps()
-        val sourceNamesByPkg = allInstalled
-            .filterNot { it.isSystemApp }
-            .filterNot { isInfiniteClonerPackage(it.packageName) }
-            .associate { it.packageName to it.displayName }
-
-        val cloneApps = allInstalled
-            .filter { it.packageName.startsWith(CLONE_PACKAGE_PREFIX) }
-            .sortedBy { it.packageName }
-
-        val items = cloneApps.map { installedClone ->
-            val seed = readCloneSeedFromApk(installedClone.baseApkPath)
-            val sourcePkg = seed?.targetPackageName ?: "unknown"
-            val sourceDisplay = sourceNamesByPkg[sourcePkg] ?: seed?.sourceDisplayName ?: sourcePkg
-            val cloneDisplay = installedClone.displayName.takeIf {
-                it.isNotBlank() && it != installedClone.packageName
-            } ?: seed?.cloneDisplayName ?: installedClone.packageName
-            val slot = seed?.slotNumber ?: parseSlotNumberFromPackageName(installedClone.packageName) ?: 0
-            val certMatch = installedClone.signingCertificateSha256?.trim()?.lowercase()?.let {
-                it == keySummary.sha256Fingerprint.lowercase()
-            }
-            val crashPayload = runCatching {
-                platformGateway.readCloneCrashSummary(installedClone.packageName)
-            }.getOrNull()
-            val sanitizedCrash = crashPayload?.rawSummary
-                ?.trim()
-                ?.takeIf { it.isNotEmpty() }
-                ?.let { StubRuntime.sanitizeDiagnosticText(it).take(MAX_CLONE_CRASH_SUMMARY_CHARS) }
-
-            CloneCrashDiagnosticItem(
-                clonePackageName = installedClone.packageName,
-                cloneDisplayName = cloneDisplay,
-                sourcePackageName = sourcePkg,
-                sourceDisplayName = sourceDisplay,
-                slotNumber = slot,
-                signatureMatchesManager = certMatch,
-                sanitizedCrashSummary = sanitizedCrash,
-                crashRecordedAtEpochMs = if (sanitizedCrash != null) crashPayload?.recordedAtEpochMs else null,
-            )
-        }.sortedWith(
-            compareByDescending<CloneCrashDiagnosticItem> { it.sanitizedCrashSummary != null }
-                .thenBy { it.sourceDisplayName.lowercase() }
-                .thenBy { it.slotNumber },
-        )
-
-        val matchingCount = items.count { it.signatureMatchesManager == true }
-        val mismatchedCount = items.count { it.signatureMatchesManager == false }
-        val crashCount = items.count { it.sanitizedCrashSummary != null }
-
-        val rawReportText = buildDiagnosticsReportText(
-            generatedAtEpochMs = nowEpochMs,
+    ): DiagnosticsReport =
+        DiagnosticsReportBuilder.collectDiagnosticsReport(
             environment = environment,
-            keySummary = keySummary,
-            shizukuStatus = shizukuStatus,
-            items = items,
-            matchingCount = matchingCount,
-            mismatchedCount = mismatchedCount,
-            crashCount = crashCount,
+            keySummary = signingKeySummary(),
+            shizukuStatus = currentShizukuStatus(),
+            allInstalled = platformGateway.listInstalledApps(),
+            readSeed = ::readCloneSeedFromApk,
+            parseSlotNumber = ::parseSlotNumberFromPackageName,
+            readCrashPayload = platformGateway::readCloneCrashSummary,
+            nowEpochMs = nowEpochMs,
         )
-        val sanitizedReportText = StubRuntime.sanitizeDiagnosticText(rawReportText)
-
-        return DiagnosticsReport(
-            generatedAtEpochMs = nowEpochMs,
-            environment = environment,
-            signingKeySummary = keySummary,
-            shizukuStatus = shizukuStatus,
-            totalInstalledClones = items.size,
-            matchingSignatureCloneCount = matchingCount,
-            mismatchedSignatureCloneCount = mismatchedCount,
-            cloneDiagnostics = items,
-            crashCount = crashCount,
-            copyableSanitizedText = sanitizedReportText,
-        )
-    }
-
-    private fun buildDiagnosticsReportText(
-        generatedAtEpochMs: Long,
-        environment: DiagnosticEnvironmentInfo,
-        keySummary: SigningKeySummary,
-        shizukuStatus: ShizukuStatus,
-        items: List<CloneCrashDiagnosticItem>,
-        matchingCount: Int,
-        mismatchedCount: Int,
-        crashCount: Int,
-    ): String {
-        val utcFormat = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
-            timeZone = TimeZone.getTimeZone("UTC")
-        }
-        return buildString {
-            appendLine("=== InfiniteCloner 脱敏诊断摘要 ===")
-            appendLine("generatedAtUtc=${utcFormat.format(Date(generatedAtEpochMs))}")
-            appendLine("managerVersion=${environment.appVersionName} (${environment.appVersionCode})")
-            appendLine("system=Android ${environment.androidRelease} (API ${environment.androidSdkInt})")
-            appendLine("device=${environment.deviceManufacturer} ${environment.deviceModel}")
-            appendLine("supportedAbis=${environment.supportedAbis.joinToString(",")}")
-            appendLine("originOs=${environment.isOriginOsDevice}")
-            appendLine("shizukuStatus=${shizukuStatus.name}")
-            appendLine("signingKeyShort=${keySummary.shortFingerprint}")
-            appendLine("signingKeySha256=${keySummary.formattedSha256Fingerprint}")
-            appendLine(
-                "installedClones=${items.size} (signatureMatched=$matchingCount, signatureMismatched=$mismatchedCount, crashRecords=$crashCount)",
-            )
-            appendLine()
-            appendLine("--- 已装分身实例概览 ---")
-            if (items.isEmpty()) {
-                appendLine("(无已安装分身实例)")
-            } else {
-                for (item in items) {
-                    val sigTag = when (item.signatureMatchesManager) {
-                        true -> "签名一致"
-                        false -> "签名不一致(需导入原签名密钥)"
-                        null -> "签名未知"
-                    }
-                    val crashTag = if (item.sanitizedCrashSummary != null) "有崩溃摘要" else "无异常记录"
-                    appendLine(
-                        "- [${item.cloneDisplayName}] slot=#${item.slotNumber} pkg=${item.clonePackageName} " +
-                            "source=${item.sourcePackageName} | $sigTag | $crashTag",
-                    )
-                }
-            }
-            appendLine()
-            appendLine("--- 分身实例脱敏崩溃摘要 ---")
-            val crashedItems = items.filter { it.sanitizedCrashSummary != null }
-            if (crashedItems.isEmpty()) {
-                appendLine("(未检测到分身实例启动或运行期崩溃日志)")
-            } else {
-                for (item in crashedItems) {
-                    val timeLabel = item.crashRecordedAtEpochMs?.let { utcFormat.format(Date(it)) } ?: "unknown"
-                    appendLine("[分身] ${item.cloneDisplayName} (${item.clonePackageName}) | source=${item.sourcePackageName} | recordedAtUtc=$timeLabel")
-                    appendLine(item.sanitizedCrashSummary)
-                    appendLine()
-                }
-            }
-        }.trimEnd()
-    }
 
     fun currentShizukuStatus(): ShizukuStatus =
         privilegedInstaller?.status() ?: ShizukuStatus.NOT_INSTALLED
@@ -1394,7 +1244,6 @@ class CloneOrchestrator(
         const val STUB_TEMPLATE_PACKAGE = "com.infinitecloner.stub.template"
         private const val CLONE_SEED_ASSET_ENTRY = "assets/ic_clone_seed.json"
         private const val MISSING_INSTALL_PERMISSION_ERROR = "请先授予「安装未知应用」权限后再执行覆盖安装"
-        private const val MAX_CLONE_CRASH_SUMMARY_CHARS = 8_192
 
         fun formatVirtualDeviceProfileDigest(profile: VirtualDeviceProfile?): String {
             if (profile == null) return "独立设备档案（首次启动生成）"

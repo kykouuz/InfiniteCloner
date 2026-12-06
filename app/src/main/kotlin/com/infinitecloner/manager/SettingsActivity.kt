@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.provider.DocumentsContract
 import android.view.LayoutInflater
 import android.view.View
 import android.widget.Button
@@ -18,7 +19,6 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
 import com.infinitecloner.core.clone.CloneOrchestrator
 import com.infinitecloner.core.clone.SigningKeyCompatibilitySummary
-import com.infinitecloner.manager.shizuku.ShizukuApkInstaller
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -28,10 +28,10 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.UUID
 
 class SettingsActivity : AppCompatActivity() {
 
-    private lateinit var shizukuInstaller: ShizukuApkInstaller
     private lateinit var orchestrator: CloneOrchestrator
 
     private lateinit var tvStatusBanner: TextView
@@ -44,25 +44,26 @@ class SettingsActivity : AppCompatActivity() {
     private lateinit var btnImportKeyBackup: Button
 
     private var currentSummary: SigningKeyCompatibilitySummary? = null
-    private var pendingExportBytes: ByteArray? = null
+    private var pendingExportStagingPath: String? = null
     private var isBusy: Boolean = false
     private var loadJob: Job? = null
 
     private val exportDocumentLauncher = registerForActivityResult(
         ActivityResultContracts.CreateDocument("application/octet-stream"),
     ) { uri: Uri? ->
-        val bytes = pendingExportBytes
-        pendingExportBytes = null
+        val stagingFile = pendingExportStagingPath?.let(::File)
+        pendingExportStagingPath = null
         if (uri == null) {
-            bytes?.fill(0)
+            deleteStagingFile(stagingFile)
             Toast.makeText(this, "已取消导出签名密钥备份", Toast.LENGTH_SHORT).show()
             return@registerForActivityResult
         }
-        if (bytes == null) {
-            Toast.makeText(this, "导出数据已失效，请重新点击导出备份", Toast.LENGTH_SHORT).show()
+        if (stagingFile == null || !stagingFile.isFile) {
+            runCatching { DocumentsContract.deleteDocument(contentResolver, uri) }
+            Toast.makeText(this, "导出临时数据已失效，请重新点击导出备份", Toast.LENGTH_SHORT).show()
             return@registerForActivityResult
         }
-        writeExportBackupToUri(uri, bytes)
+        writeExportStagingToUri(uri, stagingFile)
     }
 
     private val importDocumentLauncher = registerForActivityResult(
@@ -76,13 +77,8 @@ class SettingsActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_settings)
 
-        shizukuInstaller = ShizukuApkInstaller(this)
-        orchestrator = CloneOrchestrator(
-            platformGateway = AndroidPlatformGateway(this),
-            storageDir = File(filesDir, "clone_store"),
-            stubTemplateApkProvider = { StubTemplateExtractor.extractToPrivateStorage(this) },
-            privilegedInstaller = shizukuInstaller,
-        )
+        pendingExportStagingPath = savedInstanceState?.getString(KEY_PENDING_EXPORT_STAGING_PATH)
+        orchestrator = ManagerOrchestratorFactory.create(this)
 
         tvStatusBanner = findViewById(R.id.tvSettingsStatusBanner)
         tvKeyShortDigest = findViewById(R.id.tvKeyShortDigest)
@@ -108,11 +104,17 @@ class SettingsActivity : AppCompatActivity() {
         loadKeyState()
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        pendingExportStagingPath?.let { outState.putString(KEY_PENDING_EXPORT_STAGING_PATH, it) }
+    }
+
     override fun onDestroy() {
         loadJob?.cancel()
-        pendingExportBytes?.fill(0)
-        pendingExportBytes = null
-        shizukuInstaller.release()
+        if (isFinishing) {
+            deleteStagingFile(pendingExportStagingPath?.let(::File))
+            pendingExportStagingPath = null
+        }
         super.onDestroy()
     }
 
@@ -218,42 +220,59 @@ class SettingsActivity : AppCompatActivity() {
     private fun prepareEncryptedExport(passphrase: String) {
         setBusy(true)
         lifecycleScope.launch {
-            val exportRes = withContext(Dispatchers.IO) {
-                orchestrator.exportSigningKeyBackup(passphrase)
+            val staged = withContext(Dispatchers.IO) {
+                val exportRes = orchestrator.exportSigningKeyBackup(passphrase)
+                if (!exportRes.succeeded || exportRes.backupBytes == null) {
+                    return@withContext Result.failure<Pair<File, String>>(
+                        IllegalStateException(exportRes.errorMessage ?: "无法生成签名密钥加密备份"),
+                    )
+                }
+                val bytes = exportRes.backupBytes!!
+                runCatching {
+                    val stagingFile = File(cacheDir, "key_export_${UUID.randomUUID()}.ickb")
+                    stagingFile.writeBytes(bytes)
+                    stagingFile to (exportRes.suggestedFileName ?: "infinitecloner-signing-key.ickb")
+                }.also {
+                    bytes.fill(0)
+                }
             }
-            if (isFinishing || isDestroyed) return@launch
-            setBusy(false)
-
-            if (!exportRes.succeeded || exportRes.backupBytes == null) {
-                showErrorDialog("导出备份失败", exportRes.errorMessage ?: "无法生成签名密钥加密备份")
+            if (isFinishing || isDestroyed) {
+                staged.getOrNull()?.first?.let(::deleteStagingFile)
                 return@launch
             }
-            pendingExportBytes?.fill(0)
-            pendingExportBytes = exportRes.backupBytes
-            val fileName = exportRes.suggestedFileName ?: "infinitecloner-signing-key.ickb"
-            runCatching {
-                exportDocumentLauncher.launch(fileName)
-            }.onFailure { err ->
-                pendingExportBytes?.fill(0)
-                pendingExportBytes = null
-                showErrorDialog("无法打开系统文件选择器", err.message ?: "请检查系统文件管理组件是否可用")
+            setBusy(false)
+
+            staged.onFailure { err ->
+                showErrorDialog("导出备份失败", err.message ?: "无法生成签名密钥加密备份")
+            }.onSuccess { (stagingFile, suggestedFileName) ->
+                deleteStagingFile(pendingExportStagingPath?.let(::File))
+                pendingExportStagingPath = stagingFile.absolutePath
+                runCatching {
+                    exportDocumentLauncher.launch(suggestedFileName)
+                }.onFailure { err ->
+                    deleteStagingFile(stagingFile)
+                    pendingExportStagingPath = null
+                    showErrorDialog("无法打开系统文件选择器", err.message ?: "请检查系统文件管理组件是否可用")
+                }
             }
         }
     }
 
-    private fun writeExportBackupToUri(uri: Uri, bytes: ByteArray) {
+    private fun writeExportStagingToUri(uri: Uri, stagingFile: File) {
         setBusy(true)
         lifecycleScope.launch {
             val writeResult = withContext(Dispatchers.IO) {
                 runCatching {
                     val out = contentResolver.openOutputStream(uri)
                         ?: error("无法打开所选目标文件进行写入")
-                    out.use {
-                        it.write(bytes)
-                        it.flush()
+                    out.use { dst ->
+                        stagingFile.inputStream().use { src ->
+                            src.copyTo(dst)
+                        }
+                        dst.flush()
                     }
                 }.also {
-                    bytes.fill(0)
+                    deleteStagingFile(stagingFile)
                 }
             }
             if (isFinishing || isDestroyed) return@launch
@@ -266,6 +285,7 @@ class SettingsActivity : AppCompatActivity() {
                 tvStatusBanner.visibility = View.VISIBLE
                 Toast.makeText(this@SettingsActivity, "签名密钥备份导出成功", Toast.LENGTH_LONG).show()
             }.onFailure { err ->
+                runCatching { DocumentsContract.deleteDocument(contentResolver, uri) }
                 showErrorDialog("保存备份文件失败", "写入所选文件时发生异常：${err.message ?: err.javaClass.simpleName}")
             }
         }
@@ -386,6 +406,12 @@ class SettingsActivity : AppCompatActivity() {
         }
     }
 
+    private fun deleteStagingFile(file: File?) {
+        if (file != null && file.exists()) {
+            runCatching { file.delete() }
+        }
+    }
+
     private fun setBusy(busy: Boolean) {
         isBusy = busy
         btnExportKeyBackup.isEnabled = !busy
@@ -403,5 +429,6 @@ class SettingsActivity : AppCompatActivity() {
 
     companion object {
         private const val MAX_IMPORT_BACKUP_BYTES = 1024 * 1024
+        private const val KEY_PENDING_EXPORT_STAGING_PATH = "pending_export_staging_path"
     }
 }

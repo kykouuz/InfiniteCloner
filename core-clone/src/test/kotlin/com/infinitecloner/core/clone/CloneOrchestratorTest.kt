@@ -1749,12 +1749,17 @@ class CloneOrchestratorTest {
                 rawSummary = """
                     === InfiniteCloner Crash Summary ===
                     exception=java.lang.UnsatisfiedLinkError: dlopen failed for libijm.so
-                    debug={"password":"TopSecretLogin#8","accessToken":"tok_live_secret_777"}
+                    debug={"account":"student007","password":"TopSecretLogin#8","accessToken":"tok_live_secret_777"}
+                    password="QuotedPwd888" token='SingleTok999'
                     Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.sig12345678
                     user=13800138000 email=student@univ.edu.cn oaid=deadbeef00112233deadbeef00112233
                 """.trimIndent(),
                 recordedAtEpochMs = 1_760_000_000_000L,
             ),
+        )
+        gateway.setCloneCrashLog(
+            clonePackageName = mismatchedClone.clonePackageName,
+            payload = CloneCrashLogPayload(status = CloneCrashReadStatus.LEGACY_UPGRADE_REQUIRED),
         )
 
         val compat = manager.inspectSigningKeyCompatibility()
@@ -1783,11 +1788,13 @@ class CloneOrchestratorTest {
 
         val diag1 = report.cloneDiagnostics.single { it.clonePackageName == matchingClone.clonePackageName }
         assertEquals(true, diag1.signatureMatchesManager)
+        assertEquals(CloneCrashReadStatus.CRASH_FOUND, diag1.crashReadStatus)
         assertNotNull(diag1.sanitizedCrashSummary)
         assertEquals(1_760_000_000_000L, diag1.crashRecordedAtEpochMs)
 
         val diag2 = report.cloneDiagnostics.single { it.clonePackageName == mismatchedClone.clonePackageName }
         assertEquals(false, diag2.signatureMatchesManager)
+        assertEquals(CloneCrashReadStatus.LEGACY_UPGRADE_REQUIRED, diag2.crashReadStatus)
         assertEquals(null, diag2.sanitizedCrashSummary)
 
         val text = report.copyableSanitizedText
@@ -1796,8 +1803,12 @@ class CloneOrchestratorTest {
         assertTrue("Report must contain signing key short digest", text.contains(manager.signingKeySummary().shortFingerprint))
         assertTrue("Report must contain clone exception summary", text.contains("UnsatisfiedLinkError"))
         assertTrue("Report must flag mismatched signature clones", text.contains(mismatchedClone.clonePackageName))
+        assertTrue("Report must identify legacy clones needing overlay upgrade for crash read", text.contains("旧版分身"))
 
+        assertFalse("Must redact JSON account", text.contains("student007"))
         assertFalse("Must redact password", text.contains("TopSecretLogin#8"))
+        assertFalse("Must redact quoted password", text.contains("QuotedPwd888"))
+        assertFalse("Must redact single-quoted token", text.contains("SingleTok999"))
         assertFalse("Must redact accessToken", text.contains("tok_live_secret_777"))
         assertFalse("Must redact JWT", text.contains("eyJhbGciOiJIUzI1NiJ9"))
         assertFalse("Must redact phone", text.contains("13800138000"))
