@@ -354,10 +354,12 @@ internal object IconBadgeCompositor {
             val length = buf.getInt(offset)
             val type = String(bytes, offset + 4, 4, Charsets.US_ASCII)
             val dataStart = offset + 8
-            require(length >= 0 && dataStart + length + 4 <= bytes.size) { "Corrupt PNG chunk $type" }
+            val chunkEnd = dataStart.toLong() + length.toLong() + 4L
+            require(length >= 0 && chunkEnd <= bytes.size.toLong()) { "Corrupt PNG chunk $type" }
 
             when (type) {
                 "IHDR" -> {
+                    require(length >= 13) { "Truncated PNG IHDR chunk ($length bytes)" }
                     width = buf.getInt(dataStart)
                     height = buf.getInt(dataStart + 4)
                     bitDepth = bytes[dataStart + 8].toInt() and 0xFF
@@ -369,7 +371,7 @@ internal object IconBadgeCompositor {
                 "IDAT" -> idat.write(bytes, dataStart, length)
                 "IEND" -> break
             }
-            offset = dataStart + length + 4
+            offset = chunkEnd.toInt()
         }
 
         require(width > 0 && height > 0 && width <= 4096 && height <= 4096) { "Unsupported PNG size ${width}x$height" }
@@ -384,9 +386,11 @@ internal object IconBadgeCompositor {
             else -> error("Unsupported PNG colorType=$colorType")
         }
 
-        val inflated = inflateZlib(idat.toByteArray())
         val stride = width * bpp
-        require(inflated.size >= height * (stride + 1)) { "Truncated PNG IDAT payload" }
+        val expectedRawSize = height.toLong() * (stride.toLong() + 1L)
+        require(expectedRawSize <= MAX_DECODED_PNG_BYTES) { "PNG decoded size exceeds safety cap" }
+        val inflated = inflateZlib(idat.toByteArray(), maxBytes = expectedRawSize.toInt() + 1024)
+        require(inflated.size.toLong() >= expectedRawSize) { "Truncated PNG IDAT payload" }
 
         val prevRow = ByteArray(stride)
         val currRow = ByteArray(stride)
@@ -498,15 +502,20 @@ internal object IconBadgeCompositor {
         return out.toByteArray()
     }
 
-    private fun inflateZlib(input: ByteArray): ByteArray {
+    private const val MAX_DECODED_PNG_BYTES = 64L * 1024L * 1024L
+
+    private fun inflateZlib(input: ByteArray, maxBytes: Int): ByteArray {
         val inflater = Inflater()
         val out = ByteArrayOutputStream()
         val buffer = ByteArray(4096)
+        var total = 0
         try {
             inflater.setInput(input)
             while (!inflater.finished()) {
                 val count = inflater.inflate(buffer)
                 if (count > 0) {
+                    total += count
+                    require(total <= maxBytes) { "PNG zlib stream exceeds limit ($maxBytes bytes)" }
                     out.write(buffer, 0, count)
                 } else if (inflater.needsInput() || inflater.needsDictionary()) {
                     break

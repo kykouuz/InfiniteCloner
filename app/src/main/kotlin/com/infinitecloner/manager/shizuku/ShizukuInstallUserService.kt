@@ -2,6 +2,7 @@ package com.infinitecloner.manager.shizuku
 
 import android.os.ParcelFileDescriptor
 import java.io.BufferedReader
+import java.io.FileInputStream
 import java.io.InputStreamReader
 import java.util.concurrent.TimeUnit
 import kotlin.system.exitProcess
@@ -16,17 +17,15 @@ class ShizukuInstallUserService : IShizukuInstallService.Stub() {
     override fun installApkFromFd(
         apkFd: ParcelFileDescriptor?,
         apkSize: Long,
-        expectedPackageName: String?,
     ): String {
         if (apkFd == null || apkSize <= 0L) {
             return "ERR:-1:无效的安装包文件句柄"
         }
 
         return apkFd.use { pfd ->
-            val primary = runCatching {
+            runCatching {
                 runStreamingInstall(listOf("cmd", "package", "install", "-r", "-S", apkSize.toString()), pfd)
-            }
-            primary.getOrElse { err ->
+            }.getOrElse { err ->
                 "ERR:-1:${err.message ?: err.javaClass.simpleName}"
             }
         }
@@ -37,14 +36,14 @@ class ShizukuInstallUserService : IShizukuInstallService.Stub() {
             .redirectErrorStream(true)
             .start()
 
-        val outputBuilder = StringBuilder()
+        val outputBuffer = StringBuffer()
         val outputReaderThread = Thread {
             runCatching {
                 BufferedReader(InputStreamReader(process.inputStream, Charsets.UTF_8)).use { reader ->
                     var line = reader.readLine()
                     while (line != null) {
-                        if (outputBuilder.isNotEmpty()) outputBuilder.append('\n')
-                        outputBuilder.append(line)
+                        if (outputBuffer.isNotEmpty()) outputBuffer.append('\n')
+                        outputBuffer.append(line)
                         line = reader.readLine()
                     }
                 }
@@ -55,21 +54,21 @@ class ShizukuInstallUserService : IShizukuInstallService.Stub() {
         }
 
         try {
-            ParcelFileDescriptor.AutoCloseInputStream(pfd).use { input ->
-                process.outputStream.use { stdin ->
-                    val buffer = ByteArray(64 * 1024)
-                    while (true) {
-                        val read = input.read(buffer)
-                        if (read <= 0) break
-                        stdin.write(buffer, 0, read)
-                    }
-                    stdin.flush()
+            // Read directly from FileDescriptor without AutoCloseInputStream so outer apkFd.use owns closing once
+            val input = FileInputStream(pfd.fileDescriptor)
+            process.outputStream.use { stdin ->
+                val buffer = ByteArray(64 * 1024)
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read <= 0) break
+                    stdin.write(buffer, 0, read)
                 }
+                stdin.flush()
             }
         } catch (ioe: Exception) {
             process.destroy()
             outputReaderThread.join(1_000)
-            return "ERR:-1:写入安装流失败：${ioe.message} ${outputBuilder}"
+            return "ERR:-1:写入安装流失败：${ioe.message} $outputBuffer"
         }
 
         val finished = process.waitFor(INSTALL_TIMEOUT_SECONDS, TimeUnit.SECONDS)
@@ -80,7 +79,7 @@ class ShizukuInstallUserService : IShizukuInstallService.Stub() {
         outputReaderThread.join(2_000)
 
         val exitCode = process.exitValue()
-        val output = outputBuilder.toString().trim()
+        val output = outputBuffer.toString().trim()
         return if (exitCode == 0 && output.contains("Success", ignoreCase = true)) {
             "OK"
         } else {

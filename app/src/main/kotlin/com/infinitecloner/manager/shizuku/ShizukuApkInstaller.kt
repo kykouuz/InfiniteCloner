@@ -15,15 +15,17 @@ import rikka.shizuku.Shizuku
 import java.io.File
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 class ShizukuApkInstaller(
     private val context: Context,
 ) : PrivilegedApkInstaller {
 
-    private val lock = Any()
+    private val stateLock = Any()
     private val boundService = AtomicReference<IShizukuInstallService?>(null)
-    private var activeConnection: ServiceConnection? = null
+    private val activeConnection = AtomicReference<ServiceConnection?>(null)
+    private val released = AtomicBoolean(false)
 
     private val userServiceArgs: Shizuku.UserServiceArgs
         get() = Shizuku.UserServiceArgs(
@@ -85,7 +87,7 @@ class ShizukuApkInstaller(
 
         return try {
             val response = ParcelFileDescriptor.open(apkFile, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
-                service.installApkFromFd(pfd, apkFile.length(), clonePackageName)
+                service.installApkFromFd(pfd, apkFile.length())
             }
             if (response == "OK") {
                 InstallOutcome(
@@ -102,8 +104,7 @@ class ShizukuApkInstaller(
                 )
             }
         } catch (err: Exception) {
-            // Binder died or permission revoked mid-queue -> clear binding and signal smooth fallback
-            unbindInternal()
+            unbindCurrent()
             InstallOutcome(
                 succeeded = false,
                 mode = InstallMode.SHIZUKU_SILENT,
@@ -113,66 +114,101 @@ class ShizukuApkInstaller(
         }
     }
 
+    /**
+     * Non-blocking release safe to call from Activity.onDestroy() without stalling the main thread.
+     */
     fun release() {
-        unbindInternal()
+        released.set(true)
+        unbindCurrent()
     }
 
     private fun getOrBindService(): IShizukuInstallService? {
+        if (released.get()) return null
         val current = boundService.get()
         if (current != null && current.asBinder().isBinderAlive) {
             return current
         }
 
-        synchronized(lock) {
+        val latch = CountDownLatch(1)
+        val resolved = AtomicReference<IShizukuInstallService?>(null)
+        lateinit var conn: ServiceConnection
+        conn = object : ServiceConnection {
+            override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
+                val stub = service?.let { IShizukuInstallService.Stub.asInterface(it) }
+                if (released.get()) {
+                    unbindConnection(conn)
+                    latch.countDown()
+                    return
+                }
+                synchronized(stateLock) {
+                    if (activeConnection.get() === conn) {
+                        boundService.set(stub)
+                    }
+                }
+                resolved.set(stub)
+                latch.countDown()
+            }
+
+            override fun onServiceDisconnected(name: ComponentName?) {
+                synchronized(stateLock) {
+                    if (activeConnection.get() === conn) {
+                        boundService.set(null)
+                    }
+                }
+            }
+        }
+
+        val previousConn = synchronized(stateLock) {
             val existing = boundService.get()
             if (existing != null && existing.asBinder().isBinderAlive) {
                 return existing
             }
-            unbindLocked()
-
-            val latch = CountDownLatch(1)
-            val resolved = AtomicReference<IShizukuInstallService?>(null)
-            val conn = object : ServiceConnection {
-                override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
-                    val stub = service?.let { IShizukuInstallService.Stub.asInterface(it) }
-                    boundService.set(stub)
-                    resolved.set(stub)
-                    latch.countDown()
-                }
-
-                override fun onServiceDisconnected(name: ComponentName?) {
-                    boundService.set(null)
-                }
-            }
-            activeConnection = conn
-
-            val bindOk = runCatching {
-                Shizuku.bindUserService(userServiceArgs, conn)
-                true
-            }.getOrDefault(false)
-            if (!bindOk) {
-                activeConnection = null
-                return null
-            }
-
-            latch.await(BIND_TIMEOUT_SECONDS, TimeUnit.SECONDS)
-            return resolved.get()?.takeIf { it.asBinder().isBinderAlive }
+            boundService.set(null)
+            activeConnection.getAndSet(conn)
         }
+        if (previousConn != null) {
+            unbindConnection(previousConn)
+        }
+
+        val bindOk = runCatching {
+            Shizuku.bindUserService(userServiceArgs, conn)
+            true
+        }.getOrDefault(false)
+        if (!bindOk) {
+            clearIfCurrent(conn)
+            return null
+        }
+
+        // Wait OUTSIDE stateLock so Activity.onDestroy() -> release() never blocks the main thread
+        val connected = latch.await(BIND_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+        val service = resolved.get()?.takeIf { connected && !released.get() && it.asBinder().isBinderAlive }
+        if (service == null) {
+            clearIfCurrent(conn)
+            unbindConnection(conn)
+        }
+        return service
     }
 
-    private fun unbindInternal() {
-        synchronized(lock) {
-            unbindLocked()
+    private fun unbindCurrent() {
+        val conn = synchronized(stateLock) {
+            boundService.set(null)
+            activeConnection.getAndSet(null)
         }
-    }
-
-    private fun unbindLocked() {
-        val conn = activeConnection
-        activeConnection = null
-        boundService.set(null)
         if (conn != null) {
-            runCatching { Shizuku.unbindUserService(userServiceArgs, conn, true) }
+            unbindConnection(conn)
         }
+    }
+
+    private fun clearIfCurrent(conn: ServiceConnection) {
+        synchronized(stateLock) {
+            if (activeConnection.compareAndSet(conn, null)) {
+                boundService.set(null)
+            }
+        }
+    }
+
+    private fun unbindConnection(conn: ServiceConnection) {
+        runCatching { Shizuku.unbindUserService(userServiceArgs, conn, true) }
     }
 
     @Suppress("DEPRECATION")

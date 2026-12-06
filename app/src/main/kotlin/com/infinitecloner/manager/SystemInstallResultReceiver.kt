@@ -1,19 +1,22 @@
 package com.infinitecloner.manager
 
+import android.app.Activity
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageInstaller
 import android.os.Build
+import java.lang.ref.WeakReference
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Receives Android PackageInstaller session callbacks for orderly non-Shizuku fallback installs.
- * Launches the system confirmation UI on STATUS_PENDING_USER_ACTION and unblocks the batch queue
- * only once the user completes or cancels the current APK installation.
+ * Prefers launching the confirmation UI via the registered foreground Activity to satisfy
+ * Android 14/15 Background Activity Launch (BAL) rules across multi-APK fallback batches.
  */
 class SystemInstallResultReceiver : BroadcastReceiver() {
 
@@ -31,8 +34,8 @@ class SystemInstallResultReceiver : BroadcastReceiver() {
                     intent.getParcelableExtra(Intent.EXTRA_INTENT)
                 }
                 if (confirmIntent != null) {
-                    confirmIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    runCatching { context.startActivity(confirmIntent) }.onFailure {
+                    val launched = launchConfirmUi(context, confirmIntent)
+                    if (!launched) {
                         complete(token, succeeded = false)
                     }
                 } else {
@@ -46,11 +49,35 @@ class SystemInstallResultReceiver : BroadcastReceiver() {
         }
     }
 
+    private fun launchConfirmUi(context: Context, confirmIntent: Intent): Boolean {
+        val hostActivity = foregroundActivityRef.get()?.get()
+        if (hostActivity != null && !hostActivity.isFinishing && !hostActivity.isDestroyed) {
+            val started = runCatching {
+                hostActivity.runOnUiThread {
+                    runCatching { hostActivity.startActivity(confirmIntent) }
+                }
+                true
+            }.getOrDefault(false)
+            if (started) return true
+        }
+
+        confirmIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        return runCatching {
+            context.startActivity(confirmIntent)
+            true
+        }.getOrDefault(false)
+    }
+
     companion object {
         const val ACTION_INSTALL_RESULT = "com.infinitecloner.manager.action.SYSTEM_INSTALL_RESULT"
         const val EXTRA_SESSION_TOKEN = "extra_session_token"
 
         private val pending = ConcurrentHashMap<String, PendingInstall>()
+        private val foregroundActivityRef = AtomicReference<WeakReference<Activity>?>(null)
+
+        fun setForegroundActivity(activity: Activity?) {
+            foregroundActivityRef.set(activity?.let { WeakReference(it) })
+        }
 
         fun registerPending(token: String): PendingInstall {
             val handle = PendingInstall()

@@ -80,16 +80,22 @@ class AndroidPlatformGateway(
         }.getOrNull()
     }
 
+    override fun canRequestSystemInstalls(): Boolean = context.packageManager.canRequestPackageInstalls()
+
+    override fun openInstallPermissionSettings() {
+        val permissionIntent = Intent(
+            Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+            Uri.parse("package:${context.packageName}"),
+        ).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(permissionIntent)
+    }
+
     override fun requestInstallApk(apkFile: File, clonePackageName: String): Boolean {
         if (!apkFile.isFile) return false
-        if (!context.packageManager.canRequestPackageInstalls()) {
-            val permissionIntent = Intent(
-                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                Uri.parse("package:${context.packageName}"),
-            ).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            context.startActivity(permissionIntent)
+        if (!canRequestSystemInstalls()) {
+            openInstallPermissionSettings()
             return false
         }
 
@@ -100,7 +106,7 @@ class AndroidPlatformGateway(
             return sessionOutcome.getOrThrow()
         }
 
-        // Fallback to standard ACTION_VIEW installer intent if PackageInstaller session setup fails
+        // Last-resort fallback to ACTION_VIEW installer intent if PackageInstaller session setup fails
         return dispatchViewInstallIntent(apkFile)
     }
 
@@ -131,12 +137,16 @@ class AndroidPlatformGateway(
                     action = SystemInstallResultReceiver.ACTION_INSTALL_RESULT
                     putExtra(SystemInstallResultReceiver.EXTRA_SESSION_TOKEN, token)
                 }
-                val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+                val mutableFlag = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    PendingIntent.FLAG_MUTABLE
+                } else {
+                    0
+                }
                 val pendingIntent = PendingIntent.getBroadcast(
                     context,
                     requestCodeSeq.incrementAndGet(),
                     callbackIntent,
-                    flags,
+                    PendingIntent.FLAG_UPDATE_CURRENT or mutableFlag,
                 )
                 session.commit(pendingIntent.intentSender)
             }
@@ -145,7 +155,6 @@ class AndroidPlatformGateway(
             if (sessionId != -1) {
                 runCatching { packageInstaller.abandonSession(sessionId) }
             }
-            SystemInstallResultReceiver.unregisterPending(token)
             throw err
         } finally {
             SystemInstallResultReceiver.unregisterPending(token)

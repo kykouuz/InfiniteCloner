@@ -841,7 +841,27 @@ class CloneOrchestratorTest {
         assertEquals(2, midDropBatch.succeededCount)
         assertEquals(InstallMode.SHIZUKU_SILENT, midDropBatch.items[0].installMode)
         assertEquals(InstallMode.SYSTEM_INSTALLER, midDropBatch.items[1].installMode)
+        assertEquals(InstallMode.SYSTEM_INSTALLER, midDropBatch.installModeUsed)
+        assertTrue("Mid-queue fallback must be flagged truthfully", midDropBatch.fellBackToSystemInstaller)
         assertEquals(1, midDropGateway.installRequests.size)
+
+        // 3. System-installer fallback without unknown-sources permission opens settings once instead of spamming N times
+        val noPermGateway = FakeClonePlatformGateway(
+            apps = listOf(sourceApp),
+            allowSystemInstalls = false,
+        )
+        val noPermOrchestrator = CloneOrchestrator(
+            platformGateway = noPermGateway,
+            storageDir = tempFolder.newFolder("fallback_no_perm"),
+            stubTemplateApkProvider = { stubFixture },
+        )
+        val noPermBatch = noPermOrchestrator.createClonesBatch(
+            BatchCloneRequest(sourcePackageName = "mark.via", count = 5),
+        )
+        assertEquals(0, noPermBatch.succeededCount)
+        assertEquals(5, noPermBatch.failedCount)
+        assertEquals(1, noPermGateway.openSettingsCallCount)
+        assertTrue("Must not dispatch install intents when install permission is missing", noPermGateway.installRequests.isEmpty())
     }
 
     private fun loadStubTemplateFixture(): File {
@@ -929,17 +949,25 @@ class CloneOrchestratorTest {
     private class FakeClonePlatformGateway(
         private val apps: List<InstalledSourceApp>,
         private val icons: Map<String, ByteArray> = emptyMap(),
+        private val allowSystemInstalls: Boolean = true,
     ) : ClonePlatformGateway {
         val installRequests = mutableListOf<Pair<File, String>>()
+        var openSettingsCallCount: Int = 0
 
         override fun listInstalledApps(): List<InstalledSourceApp> = apps
 
         override fun requestInstallApk(apkFile: File, clonePackageName: String): Boolean {
             installRequests += apkFile to clonePackageName
-            return true
+            return allowSystemInstalls
         }
 
         override fun loadAppIconPng(packageName: String): ByteArray? = icons[packageName]
+
+        override fun canRequestSystemInstalls(): Boolean = allowSystemInstalls
+
+        override fun openInstallPermissionSettings() {
+            openSettingsCallCount++
+        }
     }
 
     private class FakePrivilegedApkInstaller(

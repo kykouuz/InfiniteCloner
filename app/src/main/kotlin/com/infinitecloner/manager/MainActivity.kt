@@ -14,7 +14,6 @@ import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
-import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
@@ -51,20 +50,23 @@ class MainActivity : AppCompatActivity() {
     private lateinit var adapter: SourceAppAdapter
 
     private var allSourceApps: List<SourceAppCatalogItem> = emptyList()
+    private var defaultStatusSummary: String = ""
     private var busyPackageName: String? = null
+    private var isOpeningDialog: Boolean = false
 
     private val binderReceivedListener = Shizuku.OnBinderReceivedListener {
-        runOnUiThread { updateShizukuStatusUi() }
+        runOnUiThread { if (!isDestroyed) updateShizukuStatusUi() }
     }
 
     private val binderDeadListener = Shizuku.OnBinderDeadListener {
-        runOnUiThread { updateShizukuStatusUi() }
+        runOnUiThread { if (!isDestroyed) updateShizukuStatusUi() }
     }
 
     private val permissionResultListener =
         Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
             if (requestCode == SHIZUKU_PERMISSION_REQUEST_CODE) {
                 runOnUiThread {
+                    if (isDestroyed) return@runOnUiThread
                     updateShizukuStatusUi()
                     val msg = if (grantResult == PackageManager.PERMISSION_GRANTED) {
                         "Shizuku 授权成功，批量创建分身将自动静默完成安装"
@@ -130,10 +132,17 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        SystemInstallResultReceiver.setForegroundActivity(this)
         updateShizukuStatusUi()
     }
 
+    override fun onPause() {
+        SystemInstallResultReceiver.setForegroundActivity(null)
+        super.onPause()
+    }
+
     override fun onDestroy() {
+        SystemInstallResultReceiver.setForegroundActivity(null)
         runCatching {
             Shizuku.removeBinderReceivedListener(binderReceivedListener)
             Shizuku.removeBinderDeadListener(binderDeadListener)
@@ -179,12 +188,13 @@ class MainActivity : AppCompatActivity() {
                 val apps = orchestrator.listSourceApps()
                 sha to apps
             }
+            if (isFinishing || isDestroyed) return@launch
             allSourceApps = catalog
             val incompatibleCount = catalog.count { !it.canCreateClone }
             val totalClones = catalog.sumOf { it.installedCloneCount }
             tvHeaderSummary.text =
                 "本机独享签名: ${fingerprint.take(12)}… · ${catalog.size} 个源应用 · 已装 $totalClones 个分身"
-            tvStatusBar.text = if (incompatibleCount > 0) {
+            defaultStatusSummary = if (incompatibleCount > 0) {
                 "已检测到 $incompatibleCount 个仅含 32 位原生库的老旧应用（已自动禁用创建）"
             } else {
                 "全部 ${catalog.size} 个第三方源应用均兼容纯 64 位架构"
@@ -204,121 +214,36 @@ class MainActivity : AppCompatActivity() {
             }
         }
         adapter.submit(filtered, busyPackageName)
-        if (trimmed.isNotEmpty() && busyPackageName == null) {
-            tvStatusBar.text = if (filtered.isEmpty()) {
-                "未找到匹配「${query.trim()}」的已安装第三方源应用"
-            } else {
-                "共筛选出 ${filtered.size} 个匹配「${query.trim()}」的源应用"
+        if (busyPackageName == null) {
+            tvStatusBar.text = when {
+                trimmed.isEmpty() -> defaultStatusSummary
+                filtered.isEmpty() -> "未找到匹配「${query.trim()}」的已安装第三方源应用"
+                else -> "共筛选出 ${filtered.size} 个匹配「${query.trim()}」的源应用"
             }
         }
     }
 
     private fun openBatchCreateDialog(item: SourceAppCatalogItem) {
-        if (!item.canCreateClone || busyPackageName != null) return
+        if (!item.canCreateClone || busyPackageName != null || isOpeningDialog) return
+        isOpeningDialog = true
 
         lifecycleScope.launch {
-            val occupiedSlots = withContext(Dispatchers.IO) {
-                orchestrator.findOccupiedSlots(item.packageName)
-            }
-            if (isFinishing || isDestroyed) return@launch
-
-            val dialogView = LayoutInflater.from(this@MainActivity)
-                .inflate(R.layout.dialog_batch_clone, null)
-            val ivIcon = dialogView.findViewById<ImageView>(R.id.ivDialogAppIcon)
-            val tvName = dialogView.findViewById<TextView>(R.id.tvDialogAppName)
-            val tvPkg = dialogView.findViewById<TextView>(R.id.tvDialogPackageName)
-            val tvInstallMode = dialogView.findViewById<TextView>(R.id.tvDialogInstallMode)
-            val etCount = dialogView.findViewById<EditText>(R.id.etCloneCount)
-            val tvSlotPreview = dialogView.findViewById<TextView>(R.id.tvSlotPreview)
-            val etRemark = dialogView.findViewById<EditText>(R.id.etCustomRemark)
-            val tvTitlePreview = dialogView.findViewById<TextView>(R.id.tvTitlePreview)
-
-            ivIcon.setImageDrawable(runCatching { packageManager.getApplicationIcon(item.packageName) }.getOrNull())
-            tvName.text = item.displayName
-            tvPkg.text = "${item.packageName} · v${item.versionName}"
-
-            val installMode = orchestrator.currentInstallMode()
-            tvInstallMode.text = if (installMode == InstallMode.SHIZUKU_SILENT) {
-                "当前安装模式：Shizuku 静默安装队列（全程自动完成，零确认弹窗）"
-            } else {
-                "当前安装模式：系统标准安装器回退模式（将按序逐个弹出系统确认安装）"
-            }
-
-            fun previewSlots(count: Int): List<Int> {
-                val previewLimit = count.coerceAtMost(6)
-                val slots = ArrayList<Int>(previewLimit)
-                var candidate = 1
-                while (slots.size < previewLimit) {
-                    if (candidate !in occupiedSlots) slots += candidate
-                    candidate++
+            try {
+                val occupiedSlots = withContext(Dispatchers.IO) {
+                    orchestrator.findOccupiedSlots(item.packageName)
                 }
-                return slots
+                if (isFinishing || isDestroyed) return@launch
+                BatchCreateDialogHelper.show(
+                    activity = this@MainActivity,
+                    packageManager = packageManager,
+                    item = item,
+                    occupiedSlots = occupiedSlots,
+                    installMode = orchestrator.currentInstallMode(),
+                    onConfirm = { count, remark -> startBatchCreation(item, count, remark) },
+                )
+            } finally {
+                isOpeningDialog = false
             }
-
-            fun refreshPreviews() {
-                val parsedCount = etCount.text?.toString()?.trim()?.toIntOrNull()
-                if (parsedCount == null || parsedCount < 1) {
-                    tvSlotPreview.text = "请输入大于等于 1 的正整数"
-                    tvTitlePreview.text = ""
-                    return
-                }
-                val preview = previewSlots(parsedCount)
-                val suffix = if (parsedCount > preview.size) " 等共 $parsedCount 个" else ""
-                val occupiedHint = if (occupiedSlots.isNotEmpty()) {
-                    "（已自动跳过占用槽位 ${occupiedSlots.sorted().joinToString("、") { "#$it" }}）"
-                } else {
-                    ""
-                }
-                tvSlotPreview.text = "将分配分身槽位：${preview.joinToString("、") { "#$it" }}$suffix$occupiedHint"
-
-                val remarkText = etRemark.text?.toString().orEmpty()
-                val titleSamples = preview.take(3).map { slot ->
-                    CloneOrchestrator.formatCloneDisplayName(
-                        sourceDisplayName = item.displayName,
-                        slotNumber = slot,
-                        batchCount = parsedCount,
-                        sharedRemark = remarkText,
-                    )
-                }
-                val titleSuffix = if (parsedCount > titleSamples.size) " …" else ""
-                tvTitlePreview.text = "桌面标题预览：${titleSamples.joinToString("、")}$titleSuffix"
-            }
-
-            val watcher = object : TextWatcher {
-                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
-                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
-                override fun afterTextChanged(s: Editable?) = refreshPreviews()
-            }
-            etCount.addTextChangedListener(watcher)
-            etRemark.addTextChangedListener(watcher)
-
-            dialogView.findViewById<Button>(R.id.btnPreset1).setOnClickListener { etCount.setText("1") }
-            dialogView.findViewById<Button>(R.id.btnPreset3).setOnClickListener { etCount.setText("3") }
-            dialogView.findViewById<Button>(R.id.btnPreset5).setOnClickListener { etCount.setText("5") }
-            dialogView.findViewById<Button>(R.id.btnPreset10).setOnClickListener { etCount.setText("10") }
-
-            refreshPreviews()
-
-            val dialog = AlertDialog.Builder(this@MainActivity)
-                .setTitle("批量创建分身实例")
-                .setView(dialogView)
-                .setNegativeButton(R.string.batch_cancel_button, null)
-                .setPositiveButton(R.string.batch_confirm_button, null)
-                .create()
-
-            dialog.setOnShowListener {
-                dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-                    val count = etCount.text?.toString()?.trim()?.toIntOrNull()
-                    if (count == null || count < 1) {
-                        etCount.error = "请输入大于等于 1 的正整数"
-                        return@setOnClickListener
-                    }
-                    val remark = etRemark.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }
-                    dialog.dismiss()
-                    startBatchCreation(item, count, remark)
-                }
-            }
-            dialog.show()
         }
     }
 
@@ -348,27 +273,35 @@ class MainActivity : AppCompatActivity() {
                             remark = remark,
                         ),
                         onProgress = { progress ->
-                            runOnUiThread { renderBatchProgress(item.displayName, progress) }
+                            runOnUiThread {
+                                if (!isFinishing && !isDestroyed) {
+                                    renderBatchProgress(item.displayName, progress)
+                                }
+                            }
                         },
                     )
                 }
             }
 
+            if (isFinishing || isDestroyed) return@launch
             busyPackageName = null
             layoutBatchProgress.visibility = View.GONE
             updateShizukuStatusUi()
 
             outcome.onSuccess { batch ->
-                val modeDesc = if (batch.installModeUsed == InstallMode.SHIZUKU_SILENT) {
-                    "Shizuku 静默队列"
-                } else {
-                    "系统安装器回退"
+                val modeDesc = when {
+                    batch.fellBackToSystemInstaller -> "Shizuku 静默（中途已平滑回退系统安装器）"
+                    batch.installModeUsed == InstallMode.SHIZUKU_SILENT -> "Shizuku 静默队列"
+                    else -> "系统安装器回退"
                 }
                 val summary = if (batch.failedCount == 0) {
                     "已完成 ${batch.succeededCount}/${batch.requestedCount} 个「${item.displayName}」分身创建（$modeDesc，槽位 ${batch.allocatedSlots.joinToString("、") { "#$it" }}）"
                 } else {
-                    "「${item.displayName}」批量完成：成功 ${batch.succeededCount} 个，未完成 ${batch.failedCount} 个（$modeDesc）"
+                    val firstError = batch.items.firstOrNull { !it.installSucceeded }?.errorMessage
+                    val detail = if (!firstError.isNullOrBlank()) "：$firstError" else ""
+                    "「${item.displayName}」批量完成：成功 ${batch.succeededCount} 个，未完成 ${batch.failedCount} 个（$modeDesc）$detail"
                 }
+                defaultStatusSummary = summary
                 tvStatusBar.text = summary
                 Toast.makeText(this@MainActivity, summary, Toast.LENGTH_LONG).show()
                 loadCatalogAndKeyFingerprint()

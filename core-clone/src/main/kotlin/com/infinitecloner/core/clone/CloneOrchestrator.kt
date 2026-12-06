@@ -74,7 +74,7 @@ class CloneOrchestrator(
         remark: String? = null,
     ): CloneCreationResult {
         require(slotNumber >= 1) { "分身槽位必须大于等于 1，当前为 $slotNumber" }
-        val sourceApp = resolveCompatibleSourceApp(sourcePackageName)
+        val sourceApp = resolveCompatibleSourceApp(sourcePackageName, platformGateway.listInstalledApps())
         val sourceIconPng = platformGateway.loadAppIconPng(sourceApp.packageName)
         val normalizedRemark = remark?.trim()?.takeIf { it.isNotEmpty() }
         val cloneDisplayName = formatCloneDisplayName(
@@ -82,7 +82,6 @@ class CloneOrchestrator(
             slotNumber = slotNumber,
             batchCount = 1,
             sharedRemark = normalizedRemark,
-            slotRemark = null,
         )
         val artifact = buildSignedCloneArtifact(
             sourceApp = sourceApp,
@@ -111,23 +110,58 @@ class CloneOrchestrator(
         onProgress: (BatchCloneProgress) -> Unit = {},
     ): BatchCloneResult {
         require(request.count >= 1) { "创建数量必须为正整数，当前为 ${request.count}" }
-        val sourceApp = resolveCompatibleSourceApp(request.sourcePackageName)
-        val allocatedSlots = allocateNextSlots(sourceApp.packageName, request.count)
-        val sourceIconPng = platformGateway.loadAppIconPng(sourceApp.packageName)
+        val installedApps = platformGateway.listInstalledApps()
+        val sourceApp = resolveCompatibleSourceApp(request.sourcePackageName, installedApps)
+        val occupiedSlots = findOccupiedSlotsInPackages(
+            sourcePackageName = sourceApp.packageName,
+            installedPackageNames = installedApps.map { it.packageName },
+        )
+        val allocatedSlots = allocateSlotsSkipping(occupiedSlots, request.count)
         val initialMode = currentInstallMode()
+
+        // Fail fast once if system-installer fallback lacks unknown-sources permission (avoid N Settings launches)
+        if (initialMode == InstallMode.SYSTEM_INSTALLER && !platformGateway.canRequestSystemInstalls()) {
+            platformGateway.openInstallPermissionSettings()
+            val sharedRemark = request.remark?.trim()?.takeIf { it.isNotEmpty() }
+            val failedItems = allocatedSlots.map { slot ->
+                val displayName = formatCloneDisplayName(
+                    sourceDisplayName = sourceApp.displayName,
+                    slotNumber = slot,
+                    batchCount = request.count,
+                    sharedRemark = sharedRemark,
+                )
+                BatchCloneItemResult(
+                    slotNumber = slot,
+                    clonePackageName = buildClonePackageName(sourceApp.packageName, slot),
+                    displayName = displayName,
+                    remark = sharedRemark,
+                    result = null,
+                    installMode = InstallMode.SYSTEM_INSTALLER,
+                    installSucceeded = false,
+                    errorMessage = "请先授予「安装未知应用」权限后再批量创建分身",
+                )
+            }
+            return BatchCloneResult(
+                sourcePackageName = sourceApp.packageName,
+                requestedCount = request.count,
+                allocatedSlots = allocatedSlots,
+                items = failedItems,
+                installModeUsed = InstallMode.SYSTEM_INSTALLER,
+                fellBackToSystemInstaller = false,
+            )
+        }
+
+        val sourceIconPng = platformGateway.loadAppIconPng(sourceApp.packageName)
+        val sharedRemark = request.remark?.trim()?.takeIf { it.isNotEmpty() }
         val items = ArrayList<BatchCloneItemResult>(allocatedSlots.size)
 
         for ((index, slotNumber) in allocatedSlots.withIndex()) {
             val oneBasedIndex = index + 1
-            val perSlotRemark = request.slotRemarks.getOrNull(index)?.trim()?.takeIf { it.isNotEmpty() }
-            val sharedRemark = request.remark?.trim()?.takeIf { it.isNotEmpty() }
-            val effectiveRemark = perSlotRemark ?: sharedRemark
             val cloneDisplayName = formatCloneDisplayName(
                 sourceDisplayName = sourceApp.displayName,
                 slotNumber = slotNumber,
                 batchCount = request.count,
                 sharedRemark = sharedRemark,
-                slotRemark = perSlotRemark,
             )
             val clonePackageName = buildClonePackageName(sourceApp.packageName, slotNumber)
             val plannedMode = currentInstallMode()
@@ -149,7 +183,7 @@ class CloneOrchestrator(
                     sourceApp = sourceApp,
                     slotNumber = slotNumber,
                     cloneDisplayName = cloneDisplayName,
-                    customRemark = effectiveRemark,
+                    customRemark = sharedRemark,
                     sourceIconPng = sourceIconPng,
                 )
             }
@@ -160,7 +194,7 @@ class CloneOrchestrator(
                     slotNumber = slotNumber,
                     clonePackageName = clonePackageName,
                     displayName = cloneDisplayName,
-                    remark = effectiveRemark,
+                    remark = sharedRemark,
                     result = null,
                     installMode = plannedMode,
                     installSucceeded = false,
@@ -208,7 +242,7 @@ class CloneOrchestrator(
                 signingCertificateSha256 = artifact.signingCertificateSha256,
                 installDispatched = outcome.succeeded,
                 virtualDeviceProfile = artifact.virtualDeviceProfile,
-                remark = effectiveRemark,
+                remark = sharedRemark,
                 installMode = outcome.mode,
             )
 
@@ -216,7 +250,7 @@ class CloneOrchestrator(
                 slotNumber = slotNumber,
                 clonePackageName = artifact.clonePackageName,
                 displayName = cloneDisplayName,
-                remark = effectiveRemark,
+                remark = sharedRemark,
                 result = creationResult,
                 installMode = outcome.mode,
                 installSucceeded = outcome.succeeded,
@@ -240,13 +274,14 @@ class CloneOrchestrator(
             )
         }
 
+        val usedSystemInstaller = items.any { it.installMode == InstallMode.SYSTEM_INSTALLER }
+        val usedShizukuSilent = items.any { it.installMode == InstallMode.SHIZUKU_SILENT }
         val resolvedBatchMode = when {
-            items.any { it.installMode == InstallMode.SHIZUKU_SILENT } &&
-                items.all { it.installMode == InstallMode.SHIZUKU_SILENT } -> InstallMode.SHIZUKU_SILENT
-            items.isEmpty() -> initialMode
-            items.all { it.installMode == InstallMode.SYSTEM_INSTALLER } -> InstallMode.SYSTEM_INSTALLER
+            usedSystemInstaller -> InstallMode.SYSTEM_INSTALLER
+            usedShizukuSilent -> InstallMode.SHIZUKU_SILENT
             else -> initialMode
         }
+        val fellBackMidQueue = initialMode == InstallMode.SHIZUKU_SILENT && usedSystemInstaller
 
         return BatchCloneResult(
             sourcePackageName = sourceApp.packageName,
@@ -254,11 +289,15 @@ class CloneOrchestrator(
             allocatedSlots = allocatedSlots,
             items = items,
             installModeUsed = resolvedBatchMode,
+            fellBackToSystemInstaller = fellBackMidQueue,
         )
     }
 
-    private fun resolveCompatibleSourceApp(sourcePackageName: String): InstalledSourceApp {
-        val sourceApp = platformGateway.listInstalledApps()
+    private fun resolveCompatibleSourceApp(
+        sourcePackageName: String,
+        installedApps: List<InstalledSourceApp>,
+    ): InstalledSourceApp {
+        val sourceApp = installedApps
             .firstOrNull { !it.isSystemApp && it.packageName == sourcePackageName }
             ?: throw IllegalArgumentException("未找到已安装的源应用：$sourcePackageName")
 
@@ -375,18 +414,6 @@ class CloneOrchestrator(
         return occupied
     }
 
-    private fun allocateSlotsSkipping(occupied: Set<Int>, count: Int): List<Int> {
-        val allocated = ArrayList<Int>(count)
-        var candidate = 1
-        while (allocated.size < count) {
-            if (candidate !in occupied) {
-                allocated += candidate
-            }
-            candidate++
-        }
-        return allocated
-    }
-
     private fun buildMirroredPermissions(
         requestedPermissions: List<String>,
         foregroundServiceTypes: Int,
@@ -446,15 +473,25 @@ class CloneOrchestrator(
             0x00002000 to "android.permission.FOREGROUND_SERVICE_MEDIA_PROCESSING",
         )
 
+        fun allocateSlotsSkipping(occupied: Set<Int>, count: Int): List<Int> {
+            require(count >= 1) { "创建数量必须为正整数，当前为 $count" }
+            val allocated = ArrayList<Int>(count)
+            var candidate = 1
+            while (allocated.size < count) {
+                if (candidate !in occupied) {
+                    allocated += candidate
+                }
+                candidate++
+            }
+            return allocated
+        }
+
         fun formatCloneDisplayName(
             sourceDisplayName: String,
             slotNumber: Int,
             batchCount: Int = 1,
             sharedRemark: String? = null,
-            slotRemark: String? = null,
         ): String {
-            val explicitSlotRemark = slotRemark?.trim()?.takeIf { it.isNotEmpty() }
-            if (explicitSlotRemark != null) return explicitSlotRemark
             val trimmedShared = sharedRemark?.trim()?.takeIf { it.isNotEmpty() }
             if (trimmedShared != null) {
                 return if (batchCount <= 1) trimmedShared else "$trimmedShared #$slotNumber"

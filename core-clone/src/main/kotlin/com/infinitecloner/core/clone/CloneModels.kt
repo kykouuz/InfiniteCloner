@@ -68,7 +68,6 @@ data class BatchCloneRequest(
     val sourcePackageName: String,
     val count: Int,
     val remark: String? = null,
-    val slotRemarks: List<String> = emptyList(),
 )
 
 enum class BatchCloneStage {
@@ -105,6 +104,7 @@ data class BatchCloneResult(
     val allocatedSlots: List<Int>,
     val items: List<BatchCloneItemResult>,
     val installModeUsed: InstallMode,
+    val fellBackToSystemInstaller: Boolean = false,
 ) {
     val succeededCount: Int get() = items.count { it.installSucceeded }
     val failedCount: Int get() = items.size - succeededCount
@@ -119,6 +119,8 @@ interface ClonePlatformGateway {
     fun listInstalledApps(): List<InstalledSourceApp>
     fun requestInstallApk(apkFile: File, clonePackageName: String): Boolean
     fun loadAppIconPng(packageName: String): ByteArray? = null
+    fun canRequestSystemInstalls(): Boolean = true
+    fun openInstallPermissionSettings() = Unit
 }
 
 interface PrivilegedApkInstaller {
