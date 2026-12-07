@@ -13,6 +13,7 @@ class CloneOrchestrator(
     private val storageDir: File,
     private val stubTemplateApkProvider: () -> File,
     private val privilegedInstaller: PrivilegedApkInstaller? = null,
+    private val workspaceCache: WorkspaceSnapshotCache? = null,
 ) {
     private val signingKeyStore = DeviceSigningKeyStore(File(storageDir, "signing"))
 
@@ -27,6 +28,7 @@ class CloneOrchestrator(
         val result = signingKeyStore.importEncryptedBackup(backupBytes, passphrase)
         if (result.succeeded && result.keyChanged) {
             cleanupAllCachedCloneApks()
+            runCatching { workspaceCache?.clear() }
         }
         return result
     }
@@ -62,13 +64,31 @@ class CloneOrchestrator(
             InstallMode.SYSTEM_INSTALLER
         }
 
+    fun isPackageInstalled(packageName: String): Boolean =
+        platformGateway.isPackageInstalled(packageName)
+
+    fun loadCachedWorkspaceSnapshot(): ManagerWorkspaceSnapshot? {
+        val cache = workspaceCache ?: return null
+        val cached = runCatching { cache.readSnapshot() }.getOrElse {
+            runCatching { cache.clear() }
+            return null
+        } ?: return null
+        if (cached.signingCertificateSha256 != signingCertificateSha256()) {
+            runCatching { cache.clear() }
+            return null
+        }
+        return cached
+    }
+
     fun loadWorkspaceSnapshot(): ManagerWorkspaceSnapshot {
         val partitioned = partitionInstalledApps(platformGateway.listInstalledApps())
-        return ManagerWorkspaceSnapshot(
+        val snapshot = ManagerWorkspaceSnapshot(
             signingCertificateSha256 = signingCertificateSha256(),
             cloneGroups = buildInstalledCloneGroups(partitioned, query = ""),
             sourceApps = buildSourceAppsCatalog(partitioned, query = ""),
         )
+        runCatching { workspaceCache?.replaceSnapshot(snapshot) }
+        return snapshot
     }
 
     fun listSourceApps(query: String = ""): List<SourceAppCatalogItem> {
@@ -104,6 +124,7 @@ class CloneOrchestrator(
                     incompatibilityReason = reason,
                     splitApkCount = (allApks.size - 1).coerceAtLeast(0),
                     installedCloneCount = occupiedCount,
+                    lastUpdateTimeMs = app.lastUpdateTimeMs,
                 )
             }
             .sortedBy { it.displayName.lowercase() }
@@ -155,6 +176,8 @@ class CloneOrchestrator(
                     syncStatus = syncStatus,
                     addedPermissions = addedPerms,
                     addedForegroundServiceTypes = addedFgs,
+                    cloneVersionCode = installedClone.versionCode,
+                    lastUpdateTimeMs = installedClone.lastUpdateTimeMs,
                 )
             }
 
@@ -190,6 +213,7 @@ class CloneOrchestrator(
                     needsOverlayUpgrade = pendingUpgradeCount > 0,
                     hasVersionUpdate = hasVersionUpdate,
                     pendingUpgradeCount = pendingUpgradeCount,
+                    sourceLastUpdateTimeMs = sourceApp?.lastUpdateTimeMs,
                 )
             }
 

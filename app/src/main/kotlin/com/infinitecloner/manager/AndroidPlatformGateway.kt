@@ -40,6 +40,10 @@ class AndroidPlatformGateway(
         return InstalledPackageScanner.scan(AndroidInstalledPackageDataSource(context.packageManager))
     }
 
+    override fun isPackageInstalled(packageName: String): Boolean {
+        return queryPackageSnapshot(packageName).isInstalled
+    }
+
     private inner class AndroidInstalledPackageDataSource(
         private val pm: PackageManager,
     ) : InstalledPackageDataSource {
@@ -71,6 +75,7 @@ class AndroidPlatformGateway(
                     sourceDir = appInfo.sourceDir,
                     splitSourceDirs = appInfo.splitSourceDirs?.toList().orEmpty(),
                     isSystemFlagSet = (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0,
+                    lastUpdateTimeMs = pkgInfo.lastUpdateTime,
                 )
             }
         }

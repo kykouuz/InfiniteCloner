@@ -57,6 +57,7 @@ class InstalledPackageScannerTest {
                     packageName = "mark.via",
                     versionName = "6.8.0",
                     versionCode = 20251024L,
+                    lastUpdateTimeMs = 1_760_000_000_123L,
                     sourceDir = "/data/app/via/base.apk",
                     splitSourceDirs = listOf("/data/app/via/split_arm64.apk"),
                     isSystemFlagSet = false,
@@ -73,6 +74,7 @@ class InstalledPackageScannerTest {
                     packageName = clonePkg,
                     versionName = "1.0.0",
                     versionCode = 1L,
+                    lastUpdateTimeMs = 1_760_000_999_456L,
                     sourceDir = "/data/app/clone/base.apk",
                     splitSourceDirs = emptyList(),
                     isSystemFlagSet = false,
@@ -111,10 +113,12 @@ class InstalledPackageScannerTest {
         assertEquals(listOf(File("/data/app/via/split_arm64.apk")), sourceApp.splitApkPaths)
         assertEquals(listOf("android.permission.INTERNET"), sourceApp.requestedPermissions)
         assertEquals(0x08, sourceApp.foregroundServiceTypes)
+        assertEquals(1_760_000_000_123L, sourceApp.lastUpdateTimeMs)
         assertNull(sourceApp.signingCertificateSha256)
 
         val cloneApp = scanned.single { it.packageName == clonePkg }
         assertEquals("Via #1", cloneApp.displayName)
+        assertEquals(1_760_000_999_456L, cloneApp.lastUpdateTimeMs)
         assertEquals("deadbeef", cloneApp.signingCertificateSha256)
         assertTrue(scanned.none { it.packageName == "com.android.settings" })
         assertTrue(scanned.none { it.packageName == "com.example.background_plugin" })

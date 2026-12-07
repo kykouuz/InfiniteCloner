@@ -11,6 +11,7 @@ internal data class LightweightInstalledPackage(
     val sourceDir: String?,
     val splitSourceDirs: List<String>,
     val isSystemFlagSet: Boolean,
+    val lastUpdateTimeMs: Long = 0L,
 )
 
 internal data class DetailedInstalledPackage(
@@ -64,6 +65,7 @@ internal object InstalledPackageScanner {
                 foregroundServiceTypes = details.foregroundServiceTypes,
                 isSystemApp = false,
                 signingCertificateSha256 = details.signingCertificateSha256,
+                lastUpdateTimeMs = entry.lastUpdateTimeMs,
             )
         }
         return results

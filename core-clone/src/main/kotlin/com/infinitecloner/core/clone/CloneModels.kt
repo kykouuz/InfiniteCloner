@@ -19,6 +19,7 @@ data class InstalledSourceApp(
     val foregroundServiceTypes: Int = 0,
     val isSystemApp: Boolean = false,
     val signingCertificateSha256: String? = null,
+    val lastUpdateTimeMs: Long = 0L,
 )
 
 data class SourceAppCatalogItem(
@@ -31,6 +32,7 @@ data class SourceAppCatalogItem(
     val canCreateClone: Boolean = abiCompatibility == AbiCompatibility.COMPATIBLE,
     val splitApkCount: Int = 0,
     val installedCloneCount: Int = 0,
+    val lastUpdateTimeMs: Long = 0L,
 )
 
 enum class ShizukuStatus {
@@ -139,6 +141,8 @@ data class InstalledCloneInfo(
     val syncStatus: CloneVersionSyncStatus,
     val addedPermissions: List<String> = emptyList(),
     val addedForegroundServiceTypes: Int = 0,
+    val cloneVersionCode: Long = 0L,
+    val lastUpdateTimeMs: Long = 0L,
 )
 
 data class InstalledCloneGroup(
@@ -151,7 +155,14 @@ data class InstalledCloneGroup(
     val needsOverlayUpgrade: Boolean,
     val hasVersionUpdate: Boolean,
     val pendingUpgradeCount: Int,
+    val sourceLastUpdateTimeMs: Long? = null,
 )
+
+interface WorkspaceSnapshotCache {
+    fun readSnapshot(): ManagerWorkspaceSnapshot?
+    fun replaceSnapshot(snapshot: ManagerWorkspaceSnapshot)
+    fun clear()
+}
 
 data class ManagerWorkspaceSnapshot(
     val signingCertificateSha256: String,
@@ -373,6 +384,8 @@ class IncompatibleSourceAppException(
 
 interface ClonePlatformGateway {
     fun listInstalledApps(): List<InstalledSourceApp>
+    fun isPackageInstalled(packageName: String): Boolean =
+        listInstalledApps().any { it.packageName == packageName }
     fun requestInstallApk(apkFile: File, clonePackageName: String): Boolean
     fun requestInstallApkOutcome(apkFile: File, clonePackageName: String): InstallOutcome =
         if (requestInstallApk(apkFile, clonePackageName)) {

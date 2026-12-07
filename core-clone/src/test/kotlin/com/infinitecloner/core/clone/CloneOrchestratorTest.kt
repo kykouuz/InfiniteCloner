@@ -2245,6 +2245,150 @@ class CloneOrchestratorTest {
         assertFalse("Must redact OAID", text.contains("deadbeef00112233deadbeef00112233"))
     }
 
+    @Test
+    fun loadsWorkspaceSnapshotIntoCacheWithMetadataAndServesColdStartFromCacheWithoutScanning() {
+        val sourceApk = createDummyApk("cached_via.apk", entries = listOf("classes.dex"))
+        val stubFixture = loadStubTemplateFixture()
+        val storageDir = tempFolder.newFolder("workspace_cache_storage")
+        val cache = FakeWorkspaceSnapshotCache()
+
+        val initialGateway = FakeClonePlatformGateway(
+            apps = listOf(
+                InstalledSourceApp(
+                    packageName = "mark.via",
+                    displayName = "Via",
+                    versionName = "6.8.0",
+                    versionCode = 20251024L,
+                    baseApkPath = sourceApk,
+                    lastUpdateTimeMs = 1_760_100_000_111L,
+                ),
+            ),
+            autoRegisterInstalledClones = true,
+        )
+        val firstSession = CloneOrchestrator(
+            platformGateway = initialGateway,
+            storageDir = storageDir,
+            stubTemplateApkProvider = { stubFixture },
+            workspaceCache = cache,
+        )
+
+        assertEquals(null, firstSession.loadCachedWorkspaceSnapshot())
+        firstSession.createClone(sourcePackageName = "mark.via", slotNumber = 1)
+        initialGateway.updateInstalledApp(CloneOrchestrator.buildClonePackageName("mark.via", 1)) { clone ->
+            clone.copy(versionCode = 7L, lastUpdateTimeMs = 1_760_200_000_222L)
+        }
+
+        val scannedSnapshot = firstSession.loadWorkspaceSnapshot()
+        assertEquals(1, cache.replaceCount)
+        val cachedSource = scannedSnapshot.sourceApps.single { it.packageName == "mark.via" }
+        assertEquals(20251024L, cachedSource.versionCode)
+        assertEquals(1_760_100_000_111L, cachedSource.lastUpdateTimeMs)
+        val cachedGroup = scannedSnapshot.cloneGroups.single()
+        assertEquals(1_760_100_000_111L, cachedGroup.sourceLastUpdateTimeMs)
+        val cachedClone = cachedGroup.clones.single()
+        assertEquals(7L, cachedClone.cloneVersionCode)
+        assertEquals(1_760_200_000_222L, cachedClone.lastUpdateTimeMs)
+
+        // Subsequent cold start with a fresh orchestrator reads cached snapshot without scanning installed apps
+        val coldGateway = FakeClonePlatformGateway(apps = emptyList())
+        val coldStartSession = CloneOrchestrator(
+            platformGateway = coldGateway,
+            storageDir = storageDir,
+            stubTemplateApkProvider = { stubFixture },
+            workspaceCache = cache,
+        )
+        val cachedSnapshot = coldStartSession.loadCachedWorkspaceSnapshot()
+        assertEquals(scannedSnapshot, cachedSnapshot)
+        assertEquals(0, coldGateway.listInstalledAppsCallCount)
+    }
+
+    @Test
+    fun fallsBackCleanlyWhenWorkspaceCacheThrowsOrSigningKeyChanges() {
+        val sourceApk = createDummyApk("fallback_via.apk", entries = listOf("classes.dex"))
+        val stubFixture = loadStubTemplateFixture()
+        val gateway = FakeClonePlatformGateway(
+            apps = listOf(
+                InstalledSourceApp(
+                    packageName = "mark.via",
+                    displayName = "Via",
+                    versionName = "6.8.0",
+                    versionCode = 20251024L,
+                    baseApkPath = sourceApk,
+                ),
+            ),
+        )
+        val cache = FakeWorkspaceSnapshotCache()
+
+        val backupSource = CloneOrchestrator(
+            platformGateway = gateway,
+            storageDir = tempFolder.newFolder("backup_source_storage"),
+            stubTemplateApkProvider = { stubFixture },
+        )
+        val backupBytes = requireNotNull(backupSource.exportSigningKeyBackup("CacheKey#2026").backupBytes)
+
+        val storageDir = tempFolder.newFolder("fallback_storage")
+        val orchestrator = CloneOrchestrator(
+            platformGateway = gateway,
+            storageDir = storageDir,
+            stubTemplateApkProvider = { stubFixture },
+            workspaceCache = cache,
+        )
+
+        val liveSnapshot = orchestrator.loadWorkspaceSnapshot()
+        assertEquals(1, cache.replaceCount)
+
+        // Read failure falls back to null and clears corrupt cache
+        cache.throwOnRead = true
+        assertEquals(null, orchestrator.loadCachedWorkspaceSnapshot())
+        assertEquals(1, cache.clearCount)
+        cache.throwOnRead = false
+
+        // Write failure does not break live scan return
+        cache.throwOnWrite = true
+        assertEquals(liveSnapshot, orchestrator.loadWorkspaceSnapshot())
+        cache.throwOnWrite = false
+
+        // Importing a different signing key clears cache
+        cache.replaceSnapshot(liveSnapshot)
+        val importRes = orchestrator.importSigningKeyBackup(backupBytes, "CacheKey#2026")
+        assertTrue(importRes.succeeded)
+        assertTrue(importRes.keyChanged)
+        assertEquals(2, cache.clearCount)
+        assertEquals(null, cache.stored)
+
+        // Even if stale snapshot with previous signing fingerprint remained in cache, loadCachedWorkspaceSnapshot rejects it
+        cache.stored = liveSnapshot
+        assertEquals(null, orchestrator.loadCachedWorkspaceSnapshot())
+        assertEquals(3, cache.clearCount)
+    }
+
+    @Test
+    fun checksSinglePackageInstallationThroughPlatformGatewayWithoutFullScan() {
+        val sourceApk = createDummyApk("single_check.apk", entries = listOf("classes.dex"))
+        val stubFixture = loadStubTemplateFixture()
+        val gateway = FakeClonePlatformGateway(
+            apps = listOf(
+                InstalledSourceApp(
+                    packageName = "mark.via",
+                    displayName = "Via",
+                    versionName = "6.8.0",
+                    versionCode = 1L,
+                    baseApkPath = sourceApk,
+                ),
+            ),
+        )
+        val orchestrator = CloneOrchestrator(
+            platformGateway = gateway,
+            storageDir = tempFolder.newFolder("single_check_storage"),
+            stubTemplateApkProvider = { stubFixture },
+        )
+
+        assertTrue(orchestrator.isPackageInstalled("mark.via"))
+        assertFalse(orchestrator.isPackageInstalled("com.external.uninstalled"))
+        assertEquals(listOf("mark.via", "com.external.uninstalled"), gateway.packageCheckQueries)
+        assertEquals(0, gateway.listInstalledAppsCallCount)
+    }
+
     private fun readLauncherIconPngFromApk(apkFile: File): ByteArray {
         ZipFile(apkFile).use { zip ->
             val iconEntry = zip.entries().toList().single { it.name.startsWith("res/") && it.name.endsWith(".png") }
@@ -2267,8 +2411,18 @@ class CloneOrchestratorTest {
         val launchedPackages = mutableListOf<String>()
         val keepAliveSettingsPackages = mutableListOf<String>()
         var openSettingsCallCount: Int = 0
+        var listInstalledAppsCallCount: Int = 0
+        val packageCheckQueries = mutableListOf<String>()
 
-        override fun listInstalledApps(): List<InstalledSourceApp> = installedApps.toList()
+        override fun listInstalledApps(): List<InstalledSourceApp> {
+            listInstalledAppsCallCount++
+            return installedApps.toList()
+        }
+
+        override fun isPackageInstalled(packageName: String): Boolean {
+            packageCheckQueries += packageName
+            return installedApps.any { it.packageName == packageName }
+        }
 
         override fun requestInstallApk(apkFile: File, clonePackageName: String): Boolean =
             requestInstallApkOutcome(apkFile, clonePackageName).succeeded
@@ -2405,6 +2559,30 @@ class CloneOrchestratorTest {
         override fun clearAppDataSilently(packageName: String): InstallOutcome {
             clearedPackages += packageName
             return onClearData(packageName)
+        }
+    }
+
+    private class FakeWorkspaceSnapshotCache : WorkspaceSnapshotCache {
+        var stored: ManagerWorkspaceSnapshot? = null
+        var replaceCount: Int = 0
+        var clearCount: Int = 0
+        var throwOnRead: Boolean = false
+        var throwOnWrite: Boolean = false
+
+        override fun readSnapshot(): ManagerWorkspaceSnapshot? {
+            if (throwOnRead) error("simulated db read corruption")
+            return stored
+        }
+
+        override fun replaceSnapshot(snapshot: ManagerWorkspaceSnapshot) {
+            if (throwOnWrite) error("simulated db write error")
+            replaceCount++
+            stored = snapshot
+        }
+
+        override fun clear() {
+            clearCount++
+            stored = null
         }
     }
 }
