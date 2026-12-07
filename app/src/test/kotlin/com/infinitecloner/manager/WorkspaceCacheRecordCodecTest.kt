@@ -1,6 +1,7 @@
 package com.infinitecloner.manager
 
 import com.infinitecloner.core.clone.AbiCompatibility
+import com.infinitecloner.core.clone.CloneManifestCapabilities
 import com.infinitecloner.core.clone.CloneVersionSyncStatus
 import com.infinitecloner.core.clone.InstalledCloneGroup
 import com.infinitecloner.core.clone.InstalledCloneInfo
@@ -42,8 +43,10 @@ class WorkspaceCacheRecordCodecTest {
             addedForegroundServiceTypes = 0x08,
             cloneVersionCode = 3L,
             lastUpdateTimeMs = 1_760_111_222_333L,
-            installedPermissions = listOf("android.permission.INTERNET"),
-            installedForegroundServiceTypes = 0,
+            installedCapabilities = CloneManifestCapabilities(
+                requestedPermissions = listOf("android.permission.INTERNET"),
+                foregroundServiceTypes = 0,
+            ),
         )
         val clone2 = InstalledCloneInfo(
             sourcePackageName = "mark.via",
@@ -63,8 +66,10 @@ class WorkspaceCacheRecordCodecTest {
             addedForegroundServiceTypes = 0,
             cloneVersionCode = 1L,
             lastUpdateTimeMs = 1_760_111_333_444L,
-            installedPermissions = emptyList(),
-            installedForegroundServiceTypes = 0,
+            installedCapabilities = CloneManifestCapabilities(
+                requestedPermissions = emptyList(),
+                foregroundServiceTypes = 0,
+            ),
         )
         val missingSourceClone = InstalledCloneInfo(
             sourcePackageName = "com.alpha.removed",
@@ -319,8 +324,10 @@ class WorkspaceCacheRecordCodecTest {
             syncStatus = CloneVersionSyncStatus.AUTO_HOT_SYNCED,
             cloneVersionCode = 1L,
             lastUpdateTimeMs = 1_760_111_222_333L,
-            installedPermissions = listOf("android.permission.INTERNET"),
-            installedForegroundServiceTypes = 0,
+            installedCapabilities = CloneManifestCapabilities(
+                requestedPermissions = listOf("android.permission.INTERNET"),
+                foregroundServiceTypes = 0,
+            ),
         )
         val updatedGroup = InstalledCloneGroup(
             sourcePackageName = "mark.via",

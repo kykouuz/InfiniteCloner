@@ -173,7 +173,7 @@ class CloneOrchestrator(
                 for (clone in group.clones) {
                     if (clone.clonePackageName !in removedClonePkgs &&
                         clone.clonePackageName !in parsedChangedClones &&
-                        (clone.installedPermissions == null || clone.installedForegroundServiceTypes == null)
+                        clone.installedCapabilities == null
                     ) {
                         extraClonePkgs += clone.clonePackageName
                     }
@@ -240,15 +240,12 @@ class CloneOrchestrator(
                         )
                         sourcePkg in changedSourcePkgs && liveSourceDetails != null -> {
                             val fallbackApp = extraLoadedByPkg[existingClone.clonePackageName]
-                            val clonePerms = existingClone.installedPermissions
-                                ?: fallbackApp?.requestedPermissions
-                                ?: emptyList()
-                            val cloneFgs = existingClone.installedForegroundServiceTypes
-                                ?: fallbackApp?.foregroundServiceTypes
-                                ?: 0
+                            val capabilities = existingClone.installedCapabilities ?: CloneManifestCapabilities(
+                                requestedPermissions = fallbackApp?.requestedPermissions.orEmpty(),
+                                foregroundServiceTypes = fallbackApp?.foregroundServiceTypes ?: 0,
+                            )
                             val (syncStatus, addedPerms, addedFgs) = evaluateVersionSync(
-                                clonePermissions = clonePerms,
-                                cloneFgsTypes = cloneFgs,
+                                cloneCapabilities = capabilities,
                                 builtForSourceVersionCode = existingClone.builtForSourceVersionCode,
                                 sourceApp = liveSourceDetails,
                             )
@@ -259,8 +256,7 @@ class CloneOrchestrator(
                                 syncStatus = syncStatus,
                                 addedPermissions = addedPerms,
                                 addedForegroundServiceTypes = addedFgs,
-                                installedPermissions = clonePerms,
-                                installedForegroundServiceTypes = cloneFgs,
+                                installedCapabilities = capabilities,
                             )
                         }
                         else -> existingClone
@@ -488,9 +484,12 @@ class CloneOrchestrator(
         seed: CloneSeed,
         sourceApp: InstalledSourceApp?,
     ): InstalledCloneInfo {
+        val capabilities = CloneManifestCapabilities(
+            requestedPermissions = installedClone.requestedPermissions,
+            foregroundServiceTypes = installedClone.foregroundServiceTypes,
+        )
         val (syncStatus, addedPerms, addedFgs) = evaluateVersionSync(
-            clonePermissions = installedClone.requestedPermissions,
-            cloneFgsTypes = installedClone.foregroundServiceTypes,
+            cloneCapabilities = capabilities,
             builtForSourceVersionCode = seed.sourceVersionCode,
             sourceApp = sourceApp,
         )
@@ -515,8 +514,7 @@ class CloneOrchestrator(
             addedForegroundServiceTypes = addedFgs,
             cloneVersionCode = installedClone.versionCode,
             lastUpdateTimeMs = installedClone.lastUpdateTimeMs,
-            installedPermissions = installedClone.requestedPermissions,
-            installedForegroundServiceTypes = installedClone.foregroundServiceTypes,
+            installedCapabilities = capabilities,
         )
     }
 
@@ -1603,8 +1601,7 @@ class CloneOrchestrator(
     }
 
     private fun evaluateVersionSync(
-        clonePermissions: List<String>,
-        cloneFgsTypes: Int,
+        cloneCapabilities: CloneManifestCapabilities,
         builtForSourceVersionCode: Long,
         sourceApp: InstalledSourceApp?,
     ): Triple<CloneVersionSyncStatus, List<String>, Int> {
@@ -1613,9 +1610,9 @@ class CloneOrchestrator(
         }
         val safeSourceFgs = sourceApp.foregroundServiceTypes and FGS_TYPE_SPECIAL_USE.inv()
         val requiredPermissions = buildMirroredPermissions(sourceApp.requestedPermissions, safeSourceFgs)
-        val existingPermissions = clonePermissions.toSet()
+        val existingPermissions = cloneCapabilities.requestedPermissions.toSet()
         val addedPermissions = requiredPermissions.filterNot { it in existingPermissions }
-        val addedFgs = safeSourceFgs and cloneFgsTypes.inv()
+        val addedFgs = safeSourceFgs and cloneCapabilities.foregroundServiceTypes.inv()
 
         val status = when {
             addedPermissions.isNotEmpty() || addedFgs != 0 -> CloneVersionSyncStatus.NEEDS_OVERLAY_UPGRADE

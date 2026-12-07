@@ -57,15 +57,27 @@ class AndroidPlatformGateway(
         private val pm: PackageManager,
     ) : InstalledPackageDataSource {
 
-        @Suppress("DEPRECATION")
         override fun queryLauncherPackageNames(): Set<String> {
-            val launcherIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-            val resolveInfos = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            return queryLauncherActivities(targetPackage = null)
+                .mapNotNullTo(HashSet()) { it.activityInfo?.packageName }
+        }
+
+        override fun isLauncherPackage(packageName: String): Boolean {
+            return queryLauncherActivities(targetPackage = packageName).isNotEmpty()
+        }
+
+        @Suppress("DEPRECATION")
+        private fun queryLauncherActivities(targetPackage: String?): List<android.content.pm.ResolveInfo> {
+            val launcherIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).apply {
+                if (targetPackage != null) {
+                    setPackage(targetPackage)
+                }
+            }
+            return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 pm.queryIntentActivities(launcherIntent, PackageManager.ResolveInfoFlags.of(0L))
             } else {
                 pm.queryIntentActivities(launcherIntent, 0)
             }
-            return resolveInfos.mapNotNullTo(HashSet()) { it.activityInfo?.packageName }
         }
 
         @Suppress("DEPRECATION")
@@ -86,43 +98,14 @@ class AndroidPlatformGateway(
             return pkgInfo.toDetailedPackage(includeSigningCert)
         }
 
-        @Suppress("DEPRECATION")
-        override fun loadInstalledPackage(
+        override fun loadPackageRecord(
             packageName: String,
             includeSigningCert: Boolean,
-        ): InstalledSourceApp? {
+        ): LoadedPackageRecord? {
             val pkgInfo = queryPackageInfoWithDetails(packageName, includeSigningCert) ?: return null
             val lightweight = pkgInfo.toLightweightPackage() ?: return null
-            val sourceDir = lightweight.sourceDir ?: return null
-            val isClone = packageName.startsWith(CloneOrchestrator.CLONE_PACKAGE_PREFIX)
-            if (!isClone) {
-                if (lightweight.isSystemFlagSet || CloneOrchestrator.isInfiniteClonerPackage(packageName)) {
-                    return null
-                }
-                val launcherIntent = Intent(Intent.ACTION_MAIN)
-                    .addCategory(Intent.CATEGORY_LAUNCHER)
-                    .setPackage(packageName)
-                val activities = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    pm.queryIntentActivities(launcherIntent, PackageManager.ResolveInfoFlags.of(0L))
-                } else {
-                    pm.queryIntentActivities(launcherIntent, 0)
-                }
-                if (activities.isEmpty()) return null
-            }
             val details = pkgInfo.toDetailedPackage(includeSigningCert) ?: return null
-            return InstalledSourceApp(
-                packageName = packageName,
-                displayName = details.displayName,
-                versionName = lightweight.versionName,
-                versionCode = lightweight.versionCode,
-                baseApkPath = File(sourceDir),
-                splitApkPaths = lightweight.splitSourceDirs.map(::File),
-                requestedPermissions = details.requestedPermissions,
-                foregroundServiceTypes = details.foregroundServiceTypes,
-                isSystemApp = false,
-                signingCertificateSha256 = details.signingCertificateSha256,
-                lastUpdateTimeMs = lightweight.lastUpdateTimeMs,
-            )
+            return LoadedPackageRecord(lightweight = lightweight, details = details)
         }
 
         @Suppress("DEPRECATION")

@@ -22,11 +22,17 @@ internal data class DetailedInstalledPackage(
     val signingCertificateSha256: String?,
 )
 
+internal data class LoadedPackageRecord(
+    val lightweight: LightweightInstalledPackage,
+    val details: DetailedInstalledPackage,
+)
+
 internal interface InstalledPackageDataSource {
     fun queryLauncherPackageNames(): Set<String>
+    fun isLauncherPackage(packageName: String): Boolean
     fun listLightweightPackages(): List<LightweightInstalledPackage>
     fun loadPackageDetails(packageName: String, includeSigningCert: Boolean): DetailedInstalledPackage?
-    fun loadInstalledPackage(packageName: String, includeSigningCert: Boolean): InstalledSourceApp?
+    fun loadPackageRecord(packageName: String, includeSigningCert: Boolean): LoadedPackageRecord?
 }
 
 /**
@@ -41,7 +47,7 @@ internal object InstalledPackageScanner {
         val lightweightPackages = dataSource.listLightweightPackages()
         val results = ArrayList<InstalledPackageFingerprint>()
         for (entry in lightweightPackages) {
-            if (!isEligibleCandidate(entry, launchablePackages)) continue
+            if (!isEligibleCandidate(entry) { entry.packageName in launchablePackages }) continue
             results += InstalledPackageFingerprint(
                 packageName = entry.packageName,
                 versionCode = entry.versionCode,
@@ -59,8 +65,9 @@ internal object InstalledPackageScanner {
         val results = ArrayList<InstalledSourceApp>(packageNames.size)
         for (pkg in packageNames) {
             val isClone = pkg.startsWith(CloneOrchestrator.CLONE_PACKAGE_PREFIX)
-            val loaded = dataSource.loadInstalledPackage(pkg, includeSigningCert = isClone) ?: continue
-            results += loaded
+            val record = dataSource.loadPackageRecord(pkg, includeSigningCert = isClone) ?: continue
+            if (!isEligibleCandidate(record.lightweight) { dataSource.isLauncherPackage(pkg) }) continue
+            results += assembleInstalledSourceApp(record.lightweight, record.details) ?: continue
         }
         return results
     }
@@ -71,41 +78,48 @@ internal object InstalledPackageScanner {
         val results = ArrayList<InstalledSourceApp>()
 
         for (entry in lightweightPackages) {
-            if (!isEligibleCandidate(entry, launchablePackages)) continue
             val pkg = entry.packageName
-            val sourceDir = entry.sourceDir ?: continue
+            if (!isEligibleCandidate(entry) { pkg in launchablePackages }) continue
             val isClone = pkg.startsWith(CloneOrchestrator.CLONE_PACKAGE_PREFIX)
             val details = dataSource.loadPackageDetails(
                 packageName = pkg,
                 includeSigningCert = isClone,
             ) ?: continue
 
-            results += InstalledSourceApp(
-                packageName = pkg,
-                displayName = details.displayName,
-                versionName = entry.versionName,
-                versionCode = entry.versionCode,
-                baseApkPath = File(sourceDir),
-                splitApkPaths = entry.splitSourceDirs.map(::File),
-                requestedPermissions = details.requestedPermissions,
-                foregroundServiceTypes = details.foregroundServiceTypes,
-                isSystemApp = false,
-                signingCertificateSha256 = details.signingCertificateSha256,
-                lastUpdateTimeMs = entry.lastUpdateTimeMs,
-            )
+            results += assembleInstalledSourceApp(entry, details) ?: continue
         }
         return results
     }
 
-    private fun isEligibleCandidate(
+    private inline fun isEligibleCandidate(
         entry: LightweightInstalledPackage,
-        launchablePackages: Set<String>,
+        isLaunchable: () -> Boolean,
     ): Boolean {
         if (entry.sourceDir == null) return false
         val pkg = entry.packageName
         if (pkg.startsWith(CloneOrchestrator.CLONE_PACKAGE_PREFIX)) return true
         if (entry.isSystemFlagSet) return false
         if (CloneOrchestrator.isInfiniteClonerPackage(pkg)) return false
-        return pkg in launchablePackages
+        return isLaunchable()
+    }
+
+    private fun assembleInstalledSourceApp(
+        entry: LightweightInstalledPackage,
+        details: DetailedInstalledPackage,
+    ): InstalledSourceApp? {
+        val sourceDir = entry.sourceDir ?: return null
+        return InstalledSourceApp(
+            packageName = entry.packageName,
+            displayName = details.displayName,
+            versionName = entry.versionName,
+            versionCode = entry.versionCode,
+            baseApkPath = File(sourceDir),
+            splitApkPaths = entry.splitSourceDirs.map(::File),
+            requestedPermissions = details.requestedPermissions,
+            foregroundServiceTypes = details.foregroundServiceTypes,
+            isSystemApp = false,
+            signingCertificateSha256 = details.signingCertificateSha256,
+            lastUpdateTimeMs = entry.lastUpdateTimeMs,
+        )
     }
 }

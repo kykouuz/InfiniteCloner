@@ -1,6 +1,7 @@
 package com.infinitecloner.manager
 
 import com.infinitecloner.core.clone.AbiCompatibility
+import com.infinitecloner.core.clone.CloneManifestCapabilities
 import com.infinitecloner.core.clone.CloneVersionSyncStatus
 import com.infinitecloner.core.clone.InstalledCloneGroup
 import com.infinitecloner.core.clone.InstalledCloneInfo
@@ -313,8 +314,8 @@ internal object WorkspaceCacheRecordCodec {
             syncStatus = clone.syncStatus.name,
             addedPermissionsJson = encodePermissionsJson(clone.addedPermissions),
             addedForegroundServiceTypes = clone.addedForegroundServiceTypes,
-            installedPermissionsJson = clone.installedPermissions?.let(::encodePermissionsJson),
-            installedForegroundServiceTypes = clone.installedForegroundServiceTypes,
+            installedPermissionsJson = clone.installedCapabilities?.let { encodePermissionsJson(it.requestedPermissions) },
+            installedForegroundServiceTypes = clone.installedCapabilities?.foregroundServiceTypes,
         )
 
     fun decodeSnapshot(rows: WorkspaceCacheRows): ManagerWorkspaceSnapshot? {
@@ -376,7 +377,12 @@ internal object WorkspaceCacheRecordCodec {
             require((row.installedPermissionsJson == null) == (row.installedForegroundServiceTypes == null)) {
                 "Partially populated clone capabilities in cached clone ${row.clonePackageName}"
             }
-            val installedPermissions = row.installedPermissionsJson?.let(::decodePermissionsJson)
+            val installedCapabilities = row.installedPermissionsJson?.let { permsJson ->
+                CloneManifestCapabilities(
+                    requestedPermissions = decodePermissionsJson(permsJson),
+                    foregroundServiceTypes = row.installedForegroundServiceTypes!!,
+                )
+            }
 
             val info = InstalledCloneInfo(
                 sourcePackageName = row.sourcePackageName,
@@ -396,8 +402,7 @@ internal object WorkspaceCacheRecordCodec {
                 addedForegroundServiceTypes = row.addedForegroundServiceTypes,
                 cloneVersionCode = row.cloneVersionCode,
                 lastUpdateTimeMs = row.lastUpdateTimeMs,
-                installedPermissions = installedPermissions,
-                installedForegroundServiceTypes = row.installedForegroundServiceTypes,
+                installedCapabilities = installedCapabilities,
             )
             clonesBySource.getOrPut(row.sourcePackageName) { mutableListOf() }.add(info)
         }

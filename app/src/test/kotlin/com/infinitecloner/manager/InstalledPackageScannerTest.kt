@@ -248,6 +248,8 @@ class InstalledPackageScannerTest {
             return launcherPackages
         }
 
+        override fun isLauncherPackage(packageName: String): Boolean = packageName in launcherPackages
+
         override fun listLightweightPackages(): List<LightweightInstalledPackage> {
             lightweightListCount++
             return lightweightPackages
@@ -262,31 +264,16 @@ class InstalledPackageScannerTest {
             return if (includeSigningCert) detail else detail.copy(signingCertificateSha256 = null)
         }
 
-        override fun loadInstalledPackage(
+        override fun loadPackageRecord(
             packageName: String,
             includeSigningCert: Boolean,
-        ): com.infinitecloner.core.clone.InstalledSourceApp? {
+        ): LoadedPackageRecord? {
             singlePackageQueries += packageName to includeSigningCert
             val entry = lightweightPackages.firstOrNull { it.packageName == packageName } ?: return null
-            val sourceDir = entry.sourceDir ?: return null
-            val isClone = packageName.startsWith(CloneOrchestrator.CLONE_PACKAGE_PREFIX)
-            if (!isClone) {
-                if (entry.isSystemFlagSet || CloneOrchestrator.isInfiniteClonerPackage(packageName)) return null
-                if (packageName !in launcherPackages) return null
-            }
             val detail = detailsByPackage[packageName] ?: return null
-            return com.infinitecloner.core.clone.InstalledSourceApp(
-                packageName = packageName,
-                displayName = detail.displayName,
-                versionName = entry.versionName,
-                versionCode = entry.versionCode,
-                baseApkPath = File(sourceDir),
-                splitApkPaths = entry.splitSourceDirs.map(::File),
-                requestedPermissions = detail.requestedPermissions,
-                foregroundServiceTypes = detail.foregroundServiceTypes,
-                isSystemApp = false,
-                signingCertificateSha256 = if (includeSigningCert) detail.signingCertificateSha256 else null,
-                lastUpdateTimeMs = entry.lastUpdateTimeMs,
+            return LoadedPackageRecord(
+                lightweight = entry,
+                details = if (includeSigningCert) detail else detail.copy(signingCertificateSha256 = null),
             )
         }
     }

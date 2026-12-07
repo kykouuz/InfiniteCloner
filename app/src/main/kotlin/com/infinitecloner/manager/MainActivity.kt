@@ -414,23 +414,7 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
             applyLoadedSnapshot(result.snapshot)
 
             if (result.fromCache) {
-                val syncStartMs = SystemClock.elapsedRealtime()
-                val syncResult = try {
-                    withContext(Dispatchers.IO) {
-                        workspaceCoordinator.syncAfterColdStartOrForeground()
-                    }
-                } catch (ce: CancellationException) {
-                    throw ce
-                } catch (err: Throwable) {
-                    Log.w(TAG, "Cold-start background diff failed", err)
-                    return@launch
-                }
-                if (isFinishing || isDestroyed) return@launch
-                applyIncrementalSyncResult(
-                    trigger = "Cold-start background",
-                    syncResult = syncResult,
-                    elapsedMs = SystemClock.elapsedRealtime() - syncStartMs,
-                )
+                runIncrementalSyncStep("Cold-start background")
             }
         }
     }
@@ -439,24 +423,28 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
         foregroundBroadcastSyncJob?.cancel()
         loadStateJob?.cancel()
         loadStateJob = lifecycleScope.launch {
-            val startMs = SystemClock.elapsedRealtime()
-            val syncResult = try {
-                withContext(Dispatchers.IO) {
-                    workspaceCoordinator.syncAfterColdStartOrForeground()
-                }
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (err: Throwable) {
-                Log.w(TAG, "$trigger incremental sync failed", err)
-                return@launch
-            }
-            if (isFinishing || isDestroyed) return@launch
-            applyIncrementalSyncResult(
-                trigger = trigger,
-                syncResult = syncResult,
-                elapsedMs = SystemClock.elapsedRealtime() - startMs,
-            )
+            runIncrementalSyncStep(trigger)
         }
+    }
+
+    private suspend fun runIncrementalSyncStep(trigger: String) {
+        val startMs = SystemClock.elapsedRealtime()
+        val syncResult = try {
+            withContext(Dispatchers.IO) {
+                workspaceCoordinator.syncAfterColdStartOrForeground()
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: Throwable) {
+            Log.w(TAG, "$trigger incremental sync failed", err)
+            return
+        }
+        if (isFinishing || isDestroyed) return
+        applyIncrementalSyncResult(
+            trigger = trigger,
+            syncResult = syncResult,
+            elapsedMs = SystemClock.elapsedRealtime() - startMs,
+        )
     }
 
     private fun applyIncrementalSyncResult(
@@ -540,21 +528,8 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
         }
     }
 
-    private fun loadWorkspaceState(
-        preferCache: Boolean = false,
-        silentStatus: Boolean = false,
-        statusBannerOverride: String? = null,
-    ) {
-        if (preferCache) {
-            loadInitialWorkspaceState()
-            return
-        }
-        if (statusBannerOverride != null) {
-            recentOperationBanner = statusBannerOverride
-        }
-        if (!silentStatus && busyOperationLabel == null) {
-            tvStatusBar.text = "正在扫描已装分身实例与第三方源应用…"
-        }
+    private fun reloadLiveWorkspaceSnapshot(statusBannerOverride: String) {
+        recentOperationBanner = statusBannerOverride
         foregroundBroadcastSyncJob?.cancel()
         loadStateJob?.cancel()
         loadStateJob = lifecycleScope.launch {
@@ -562,7 +537,7 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
                 workspaceCoordinator.forceFullRefresh()
             }
             if (isFinishing || isDestroyed) return@launch
-            applyLoadedSnapshot(snapshot)
+            applyLoadedSnapshot(snapshot, statusBannerOverride = statusBannerOverride)
         }
     }
 
@@ -1196,7 +1171,7 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
         tvStatusBar.text = summary
         Toast.makeText(this, summary, Toast.LENGTH_LONG).show()
         if (refreshedSnapshot == null) {
-            loadWorkspaceState(preferCache = false, silentStatus = true, statusBannerOverride = summary)
+            reloadLiveWorkspaceSnapshot(statusBannerOverride = summary)
         }
     }
 

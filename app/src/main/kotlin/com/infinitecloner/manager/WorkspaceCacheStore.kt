@@ -42,9 +42,10 @@ internal class SqliteWorkspaceCacheStore(
                 snapshot = snapshot,
                 updatedAtMs = System.currentTimeMillis(),
             )
-            executeWriteWithResetRetry { db ->
-                writeRowsTransactionallyLocked(db, rows)
-            }
+            executeWriteWithResetRetry(
+                primaryWrite = { db -> writeRowsTransactionallyLocked(db, rows) },
+                retryAfterReset = { db -> writeRowsTransactionallyLocked(db, rows) },
+            )
         }
     }
 
@@ -56,19 +57,20 @@ internal class SqliteWorkspaceCacheStore(
             val nowMs = System.currentTimeMillis()
             val encodedDelta = WorkspaceCacheRecordCodec.encodeDelta(delta, updatedAtMs = nowMs)
             executeWriteWithResetRetry(
-                onResetRetry = { db ->
+                primaryWrite = { db ->
+                    applyDeltaTransactionallyLocked(db, encodedDelta, fallbackSnapshot, nowMs)
+                },
+                retryAfterReset = { db ->
                     val fullRows = WorkspaceCacheRecordCodec.encodeSnapshot(fallbackSnapshot, nowMs)
                     writeRowsTransactionallyLocked(db, fullRows)
                 },
-            ) { db ->
-                applyDeltaTransactionallyLocked(db, encodedDelta, fallbackSnapshot, nowMs)
-            }
+            )
         }
     }
 
     private inline fun executeWriteWithResetRetry(
-        onResetRetry: (SQLiteDatabase) -> Unit = {},
         primaryWrite: (SQLiteDatabase) -> Unit,
+        retryAfterReset: (SQLiteDatabase) -> Unit,
     ) {
         try {
             primaryWrite(getHelperLocked().writableDatabase)
@@ -76,23 +78,7 @@ internal class SqliteWorkspaceCacheStore(
             Log.w(TAG, "Workspace cache write failed; rebuilding SQLite cache and retrying once", firstErr)
             resetDatabaseLocked()
             try {
-                onResetRetry(getHelperLocked().writableDatabase)
-            } catch (retryErr: Exception) {
-                Log.w(TAG, "Workspace cache retry write failed; continuing without cached state", retryErr)
-            }
-        }
-    }
-
-    private fun executeWriteWithResetRetry(
-        primaryWrite: (SQLiteDatabase) -> Unit,
-    ) {
-        try {
-            primaryWrite(getHelperLocked().writableDatabase)
-        } catch (firstErr: Exception) {
-            Log.w(TAG, "Workspace cache write failed; rebuilding SQLite cache and retrying once", firstErr)
-            resetDatabaseLocked()
-            try {
-                primaryWrite(getHelperLocked().writableDatabase)
+                retryAfterReset(getHelperLocked().writableDatabase)
             } catch (retryErr: Exception) {
                 Log.w(TAG, "Workspace cache retry write failed; continuing without cached state", retryErr)
             }

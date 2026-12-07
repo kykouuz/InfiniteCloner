@@ -131,6 +131,11 @@ enum class CloneVersionSyncStatus {
     SOURCE_MISSING,
 }
 
+data class CloneManifestCapabilities(
+    val requestedPermissions: List<String> = emptyList(),
+    val foregroundServiceTypes: Int = 0,
+)
+
 data class InstalledCloneInfo(
     val sourcePackageName: String,
     val sourceDisplayName: String,
@@ -149,8 +154,7 @@ data class InstalledCloneInfo(
     val addedForegroundServiceTypes: Int = 0,
     val cloneVersionCode: Long = 0L,
     val lastUpdateTimeMs: Long = 0L,
-    val installedPermissions: List<String>? = null,
-    val installedForegroundServiceTypes: Int? = null,
+    val installedCapabilities: CloneManifestCapabilities? = null,
 )
 
 data class InstalledCloneGroup(
