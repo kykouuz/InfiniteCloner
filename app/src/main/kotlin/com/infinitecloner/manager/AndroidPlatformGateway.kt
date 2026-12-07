@@ -36,24 +36,62 @@ class AndroidPlatformGateway(
 
     private val operationMonitor = PackageOperationMonitor()
 
-    @Suppress("DEPRECATION")
     override fun listInstalledApps(): List<InstalledSourceApp> {
-        val pm = context.packageManager
-        val flags = PackageManager.GET_PERMISSIONS or
-            PackageManager.GET_SERVICES or
-            PackageManager.GET_SIGNING_CERTIFICATES
-        val packages = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            pm.getInstalledPackages(PackageManager.PackageInfoFlags.of(flags.toLong()))
-        } else {
-            pm.getInstalledPackages(flags)
+        return InstalledPackageScanner.scan(AndroidInstalledPackageDataSource(context.packageManager))
+    }
+
+    private inner class AndroidInstalledPackageDataSource(
+        private val pm: PackageManager,
+    ) : InstalledPackageDataSource {
+
+        @Suppress("DEPRECATION")
+        override fun queryLauncherPackageNames(): Set<String> {
+            val launcherIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+            val resolveInfos = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.queryIntentActivities(launcherIntent, PackageManager.ResolveInfoFlags.of(0L))
+            } else {
+                pm.queryIntentActivities(launcherIntent, 0)
+            }
+            return resolveInfos.mapNotNullTo(HashSet()) { it.activityInfo?.packageName }
         }
 
-        return packages.mapNotNull { pkgInfo ->
-            val appInfo = pkgInfo.applicationInfo ?: return@mapNotNull null
-            val sourceDir = appInfo.sourceDir ?: return@mapNotNull null
-            val hasLaunchIntent = pm.getLaunchIntentForPackage(pkgInfo.packageName) != null
-            val isSystem = (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0 || !hasLaunchIntent
+        @Suppress("DEPRECATION")
+        override fun listLightweightPackages(): List<LightweightInstalledPackage> {
+            val packages = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getInstalledPackages(PackageManager.PackageInfoFlags.of(0L))
+            } else {
+                pm.getInstalledPackages(0)
+            }
+            return packages.mapNotNull { pkgInfo ->
+                val appInfo = pkgInfo.applicationInfo ?: return@mapNotNull null
+                LightweightInstalledPackage(
+                    packageName = pkgInfo.packageName,
+                    versionName = pkgInfo.versionName ?: "",
+                    versionCode = pkgInfo.longVersionCode,
+                    sourceDir = appInfo.sourceDir,
+                    splitSourceDirs = appInfo.splitSourceDirs?.toList().orEmpty(),
+                    isSystemFlagSet = (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0,
+                )
+            }
+        }
 
+        @Suppress("DEPRECATION")
+        override fun loadPackageDetails(
+            packageName: String,
+            includeSigningCert: Boolean,
+        ): DetailedInstalledPackage? {
+            var flags = PackageManager.GET_PERMISSIONS or PackageManager.GET_SERVICES
+            if (includeSigningCert) {
+                flags = flags or PackageManager.GET_SIGNING_CERTIFICATES
+            }
+            val pkgInfo = runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    pm.getPackageInfo(packageName, PackageManager.PackageInfoFlags.of(flags.toLong()))
+                } else {
+                    pm.getPackageInfo(packageName, flags)
+                }
+            }.getOrNull() ?: return null
+            val appInfo = pkgInfo.applicationInfo ?: return null
             val label = runCatching { appInfo.loadLabel(pm).toString() }.getOrDefault(pkgInfo.packageName)
             val fgsMask = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 pkgInfo.services.orEmpty().fold(0) { acc, svc ->
@@ -63,23 +101,14 @@ class AndroidPlatformGateway(
             } else {
                 0
             }
-            val certSha256 = if (pkgInfo.packageName.startsWith(CloneOrchestrator.CLONE_PACKAGE_PREFIX)) {
-                extractSigningCertSha256(pkgInfo)
-            } else {
-                null
-            }
-
-            InstalledSourceApp(
-                packageName = pkgInfo.packageName,
+            val certSha256 = if (includeSigningCert) extractSigningCertSha256(pkgInfo) else null
+            return DetailedInstalledPackage(
                 displayName = label,
-                versionName = pkgInfo.versionName ?: "",
-                versionCode = pkgInfo.longVersionCode,
-                baseApkPath = File(sourceDir),
-                splitApkPaths = appInfo.splitSourceDirs?.map(::File).orEmpty(),
                 requestedPermissions = pkgInfo.requestedPermissions?.toList().orEmpty(),
                 foregroundServiceTypes = fgsMask,
-                isSystemApp = isSystem,
                 signingCertificateSha256 = certSha256,
+                baseApkPath = appInfo.sourceDir?.let(::File),
+                splitApkPaths = appInfo.splitSourceDirs?.map(::File),
             )
         }
     }

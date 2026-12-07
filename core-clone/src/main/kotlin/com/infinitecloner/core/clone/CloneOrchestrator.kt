@@ -63,37 +63,38 @@ class CloneOrchestrator(
         }
 
     fun loadWorkspaceSnapshot(): ManagerWorkspaceSnapshot {
-        val allInstalled = platformGateway.listInstalledApps()
+        val partitioned = partitionInstalledApps(platformGateway.listInstalledApps())
         return ManagerWorkspaceSnapshot(
             signingCertificateSha256 = signingCertificateSha256(),
-            cloneGroups = buildInstalledCloneGroups(allInstalled, query = ""),
-            sourceApps = buildSourceAppsCatalog(allInstalled, query = ""),
+            cloneGroups = buildInstalledCloneGroups(partitioned, query = ""),
+            sourceApps = buildSourceAppsCatalog(partitioned, query = ""),
         )
     }
 
     fun listSourceApps(query: String = ""): List<SourceAppCatalogItem> {
-        return buildSourceAppsCatalog(platformGateway.listInstalledApps(), query)
+        val partitioned = partitionInstalledApps(platformGateway.listInstalledApps())
+        return buildSourceAppsCatalog(partitioned, query)
     }
 
     private fun buildSourceAppsCatalog(
-        allInstalled: List<InstalledSourceApp>,
+        partitioned: PartitionedInstalledApps,
         query: String,
     ): List<SourceAppCatalogItem> {
-        val installedPackageNames = allInstalled.map { it.packageName }
         val normalizedQuery = query.trim().lowercase()
+        val matchingSources = partitioned.sourceAppsByPkg.values.filter { app ->
+            normalizedQuery.isEmpty() ||
+                app.displayName.lowercase().contains(normalizedQuery) ||
+                app.packageName.lowercase().contains(normalizedQuery)
+        }
+        if (matchingSources.isEmpty()) return emptyList()
 
-        return allInstalled
-            .filterNot { it.isSystemApp }
-            .filterNot { isInfiniteClonerPackage(it.packageName) }
-            .filter { app ->
-                normalizedQuery.isEmpty() ||
-                    app.displayName.lowercase().contains(normalizedQuery) ||
-                    app.packageName.lowercase().contains(normalizedQuery)
-            }
+        val occupiedSlotsByPrefix = collectOccupiedSlotsByPrefix(partitioned.cloneApps)
+
+        return matchingSources
             .map { app ->
                 val allApks = app.allApkFiles()
                 val (compatibility, reason) = AbiInspector.inspect(allApks)
-                val occupiedSlots = findOccupiedSlotsInPackages(app.packageName, installedPackageNames)
+                val occupiedCount = occupiedSlotsByPrefix[buildClonePackagePrefix(app.packageName)]?.size ?: 0
                 SourceAppCatalogItem(
                     packageName = app.packageName,
                     displayName = app.displayName,
@@ -102,7 +103,7 @@ class CloneOrchestrator(
                     abiCompatibility = compatibility,
                     incompatibilityReason = reason,
                     splitApkCount = (allApks.size - 1).coerceAtLeast(0),
-                    installedCloneCount = occupiedSlots.size,
+                    installedCloneCount = occupiedCount,
                 )
             }
             .sortedBy { it.displayName.lowercase() }
@@ -120,20 +121,17 @@ class CloneOrchestrator(
     }
 
     fun listInstalledCloneGroups(query: String = ""): List<InstalledCloneGroup> {
-        return buildInstalledCloneGroups(platformGateway.listInstalledApps(), query)
+        val partitioned = partitionInstalledApps(platformGateway.listInstalledApps())
+        return buildInstalledCloneGroups(partitioned, query)
     }
 
     private fun buildInstalledCloneGroups(
-        allInstalled: List<InstalledSourceApp>,
+        partitioned: PartitionedInstalledApps,
         query: String,
     ): List<InstalledCloneGroup> {
-        val sourceAppsByPkg = allInstalled
-            .filterNot { it.isSystemApp }
-            .filterNot { isInfiniteClonerPackage(it.packageName) }
-            .associateBy { it.packageName }
+        val sourceAppsByPkg = partitioned.sourceAppsByPkg
 
-        val cloneInfos = allInstalled
-            .filter { it.packageName.startsWith(CLONE_PACKAGE_PREFIX) }
+        val cloneInfos = partitioned.cloneApps
             .mapNotNull { installedClone ->
                 val seed = readCloneSeedFromApk(installedClone.baseApkPath) ?: return@mapNotNull null
                 val sourceApp = sourceAppsByPkg[seed.targetPackageName]
@@ -1188,11 +1186,51 @@ class CloneOrchestrator(
         }
     }
 
-    private fun parseSlotNumberFromPackageName(clonePackageName: String): Int? {
-        val markerIdx = clonePackageName.lastIndexOf(".s")
-        if (markerIdx < 0) return null
-        return clonePackageName.substring(markerIdx + 2).toIntOrNull()?.takeIf { it >= 1 }
+    private data class PartitionedInstalledApps(
+        val sourceAppsByPkg: Map<String, InstalledSourceApp>,
+        val cloneApps: List<InstalledSourceApp>,
+    )
+
+    private fun partitionInstalledApps(
+        allInstalled: List<InstalledSourceApp>,
+    ): PartitionedInstalledApps {
+        val sourceAppsByPkg = LinkedHashMap<String, InstalledSourceApp>()
+        val cloneApps = mutableListOf<InstalledSourceApp>()
+        for (app in allInstalled) {
+            when {
+                app.packageName.startsWith(CLONE_PACKAGE_PREFIX) -> cloneApps += app
+                !app.isSystemApp && !isInfiniteClonerPackage(app.packageName) ->
+                    sourceAppsByPkg[app.packageName] = app
+            }
+        }
+        return PartitionedInstalledApps(
+            sourceAppsByPkg = sourceAppsByPkg,
+            cloneApps = cloneApps,
+        )
     }
+
+    private fun collectOccupiedSlotsByPrefix(
+        cloneApps: List<InstalledSourceApp>,
+    ): Map<String, Set<Int>> {
+        if (cloneApps.isEmpty()) return emptyMap()
+        val slotsByPrefix = HashMap<String, MutableSet<Int>>()
+        for (clone in cloneApps) {
+            val parsed = parseClonePrefixAndSlot(clone.packageName) ?: continue
+            slotsByPrefix.getOrPut(parsed.first) { linkedSetOf() }.add(parsed.second)
+        }
+        return slotsByPrefix
+    }
+
+    private fun parseClonePrefixAndSlot(clonePackageName: String): Pair<String, Int>? {
+        if (!clonePackageName.startsWith(CLONE_PACKAGE_PREFIX)) return null
+        val markerIdx = clonePackageName.lastIndexOf(".s")
+        if (markerIdx <= CLONE_PACKAGE_PREFIX.length) return null
+        val slot = clonePackageName.substring(markerIdx + 2).toIntOrNull()?.takeIf { it >= 1 } ?: return null
+        return clonePackageName.substring(0, markerIdx) to slot
+    }
+
+    private fun parseSlotNumberFromPackageName(clonePackageName: String): Int? =
+        parseClonePrefixAndSlot(clonePackageName)?.second
 
     private data class BuiltCloneArtifact(
         val clonePackageName: String,
@@ -1238,15 +1276,12 @@ class CloneOrchestrator(
         sourcePackageName: String,
         installedPackageNames: Collection<String>,
     ): Set<Int> {
-        val prefix = "${buildClonePackagePrefix(sourcePackageName)}.s"
+        val expectedPrefix = buildClonePackagePrefix(sourcePackageName)
         val occupied = linkedSetOf<Int>()
         for (pkg in installedPackageNames) {
-            if (pkg.startsWith(prefix)) {
-                val suffix = pkg.removePrefix(prefix)
-                val slot = suffix.toIntOrNull()
-                if (slot != null && slot >= 1) {
-                    occupied += slot
-                }
+            val parsed = parseClonePrefixAndSlot(pkg) ?: continue
+            if (parsed.first == expectedPrefix) {
+                occupied += parsed.second
             }
         }
         return occupied

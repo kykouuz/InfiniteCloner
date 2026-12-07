@@ -1,10 +1,15 @@
 package com.infinitecloner.manager
 
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.os.Bundle
+import android.os.SystemClock
 import android.text.Editable
 import android.text.TextWatcher
+import android.util.Log
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
@@ -16,6 +21,7 @@ import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
@@ -31,6 +37,7 @@ import com.infinitecloner.core.clone.IncompatibleSourceAppException
 import com.infinitecloner.core.clone.InstallMode
 import com.infinitecloner.core.clone.InstalledCloneGroup
 import com.infinitecloner.core.clone.InstalledCloneInfo
+import com.infinitecloner.core.clone.ManagerWorkspaceSnapshot
 import com.infinitecloner.core.clone.ShizukuStatus
 import com.infinitecloner.core.clone.SourceAppCatalogItem
 import com.infinitecloner.manager.shizuku.ShizukuApkInstaller
@@ -51,6 +58,8 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
 
     private lateinit var shizukuInstaller: ShizukuApkInstaller
     private lateinit var orchestrator: CloneOrchestrator
+    private lateinit var iconLoader: AndroidAppIconLoader
+    private var packageChangeReceiver: BroadcastReceiver? = null
 
     private lateinit var tvHeaderSummary: TextView
     private lateinit var tvShizukuStatus: TextView
@@ -82,6 +91,8 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
     private var isOpeningDialog: Boolean = false
     private var hasCompletedInitialLoad: Boolean = false
     private var loadStateJob: Job? = null
+    private var previousSourceVersions: Map<String, Long> = emptyMap()
+    private var previousCloneSignatures: Map<String, Pair<Int, String>> = emptyMap()
 
     private val binderReceivedListener = Shizuku.OnBinderReceivedListener {
         runOnUiThread { if (!isDestroyed) updateShizukuStatusUi() }
@@ -116,6 +127,8 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
             context = this,
             privilegedInstaller = shizukuInstaller,
         )
+        iconLoader = AndroidAppIconLoader(this)
+        registerPackageChangeReceiver()
 
         tvHeaderSummary = findViewById(R.id.tvHeaderSummary)
         tvShizukuStatus = findViewById(R.id.tvShizukuStatus)
@@ -162,14 +175,14 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
         }
 
         cloneGroupAdapter = InstalledCloneGroupAdapter(
-            packageManager = packageManager,
+            iconLoader = iconLoader,
             actions = this,
         )
         rvCloneGroups.layoutManager = LinearLayoutManager(this)
         rvCloneGroups.adapter = cloneGroupAdapter
 
         sourceAdapter = SourceAppAdapter(
-            packageManager = packageManager,
+            iconLoader = iconLoader,
             onCreateClick = ::openBatchCreateDialog,
         )
         rvSourceApps.layoutManager = LinearLayoutManager(this)
@@ -226,6 +239,9 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
 
     override fun onDestroy() {
         loadStateJob?.cancel()
+        packageChangeReceiver?.let { runCatching { unregisterReceiver(it) } }
+        packageChangeReceiver = null
+        iconLoader.shutdown()
         AppForegroundTracker.onActivityDestroyed(this)
         SystemInstallResultReceiver.clearForegroundActivity(this)
         runCatching {
@@ -305,15 +321,22 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
         }
         loadStateJob?.cancel()
         loadStateJob = lifecycleScope.launch {
+            val startMs = SystemClock.elapsedRealtime()
             val snapshot = withContext(Dispatchers.IO) {
                 orchestrator.loadWorkspaceSnapshot()
             }
+            val elapsedMs = SystemClock.elapsedRealtime() - startMs
             if (isFinishing || isDestroyed) return@launch
             hasCompletedInitialLoad = true
+            invalidateChangedPackageIcons(snapshot)
             allCloneGroups = snapshot.cloneGroups
             allSourceApps = snapshot.sourceApps
 
             val totalClones = snapshot.cloneGroups.sumOf { it.clones.size }
+            Log.i(
+                TAG,
+                "Workspace scan finished in ${elapsedMs}ms: sourceApps=${snapshot.sourceApps.size}, cloneGroups=${snapshot.cloneGroups.size}, clones=$totalClones",
+            )
             val pendingUpgradeGroups = snapshot.cloneGroups.count { it.needsOverlayUpgrade }
             val incompatibleCount = snapshot.sourceApps.count { !it.canCreateClone }
 
@@ -492,6 +515,7 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
             indeterminate = true,
             errorPrefix = "修改备注失败",
             block = { orchestrator.updateCloneRemark(clone.clonePackageName, newRemark) },
+            onBeforeReload = { iconLoader.invalidatePackage(clone.clonePackageName) },
             formatSuccess = { res ->
                 when {
                     res.succeeded ->
@@ -513,6 +537,7 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
             indeterminate = true,
             errorPrefix = "换机重置失败",
             block = { orchestrator.resetCloneDevice(clone.clonePackageName) },
+            onBeforeReload = { iconLoader.invalidatePackage(clone.clonePackageName) },
             formatSuccess = { res ->
                 when {
                     res.succeeded -> {
@@ -541,6 +566,9 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
             indeterminate = false,
             maxProgress = group.clones.size * 100,
             errorPrefix = "无损覆盖升级失败",
+            onBeforeReload = { batch ->
+                batch.items.forEach { iconLoader.invalidatePackage(it.clonePackageName) }
+            },
             block = {
                 orchestrator.upgradeClonesForSource(
                     sourcePackageName = group.sourcePackageName,
@@ -582,6 +610,7 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
             indeterminate = true,
             errorPrefix = "卸载分身失败",
             block = { orchestrator.uninstallClone(clone.clonePackageName) },
+            onBeforeReload = { iconLoader.invalidatePackage(clone.clonePackageName) },
             formatSuccess = { res ->
                 when {
                     res.succeeded -> {
@@ -605,6 +634,9 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
             indeterminate = false,
             maxProgress = group.clones.size * 100,
             errorPrefix = "整组批量卸载失败",
+            onBeforeReload = { batch ->
+                batch.items.forEach { iconLoader.invalidatePackage(it.clonePackageName) }
+            },
             block = {
                 orchestrator.uninstallClonesForSource(
                     sourcePackageName = group.sourcePackageName,
@@ -643,7 +675,7 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
                 if (isFinishing || isDestroyed) return@launch
                 BatchCreateDialogHelper.show(
                     activity = this@MainActivity,
-                    packageManager = packageManager,
+                    iconLoader = iconLoader,
                     item = item,
                     occupiedSlots = occupiedSlots,
                     installMode = orchestrator.currentInstallMode(),
@@ -687,6 +719,7 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
             },
             onFinished = { busySourcePackageName = null },
             onBeforeReload = { batch ->
+                batch.items.forEach { iconLoader.invalidatePackage(it.clonePackageName) }
                 if (batch.succeededCount > 0) {
                     activeTab = HomeTab.INSTALLED_CLONES
                     renderTabChrome()
@@ -846,8 +879,53 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
         else -> "系统标准确认"
     }
 
+    private fun registerPackageChangeReceiver() {
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                PackageIconInvalidator.onPackageBroadcast(
+                    action = intent?.action,
+                    packageName = intent?.data?.schemeSpecificPart,
+                    invalidate = iconLoader::invalidatePackage,
+                )
+            }
+        }
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_PACKAGE_ADDED)
+            addAction(Intent.ACTION_PACKAGE_REPLACED)
+            addAction(Intent.ACTION_PACKAGE_REMOVED)
+            addAction(Intent.ACTION_PACKAGE_FULLY_REMOVED)
+            addAction(Intent.ACTION_PACKAGE_CHANGED)
+            addDataScheme("package")
+        }
+        ContextCompat.registerReceiver(this, receiver, filter, ContextCompat.RECEIVER_EXPORTED)
+        packageChangeReceiver = receiver
+    }
+
+    private fun invalidateChangedPackageIcons(snapshot: ManagerWorkspaceSnapshot) {
+        val nextSourceVersions = snapshot.sourceApps.associate { it.packageName to it.versionCode }
+        invalidateRemovedOrChangedKeys(previousSourceVersions, nextSourceVersions)
+        previousSourceVersions = nextSourceVersions
+
+        val nextCloneSignatures = snapshot.cloneGroups
+            .flatMap { it.clones }
+            .associate { it.clonePackageName to (it.seedVersion to it.displayName) }
+        invalidateRemovedOrChangedKeys(previousCloneSignatures, nextCloneSignatures)
+        previousCloneSignatures = nextCloneSignatures
+    }
+
+    private fun <T> invalidateRemovedOrChangedKeys(
+        previous: Map<String, T>,
+        next: Map<String, T>,
+    ) {
+        for ((pkg, prevValue) in previous) {
+            if (next[pkg] != prevValue) {
+                iconLoader.invalidatePackage(pkg)
+            }
+        }
+    }
+
     private class SourceAppAdapter(
-        private val packageManager: PackageManager,
+        private val iconLoader: AndroidAppIconLoader,
         private val onCreateClick: (SourceAppCatalogItem) -> Unit,
     ) : RecyclerView.Adapter<SourceAppAdapter.ViewHolder>() {
 
@@ -856,6 +934,7 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
         private var anyBusy: Boolean = false
 
         fun submit(newItems: List<SourceAppCatalogItem>, busyPackageName: String?, globalBusy: Boolean) {
+            if (items == newItems && busyPackage == busyPackageName && anyBusy == globalBusy) return
             items = newItems
             busyPackage = busyPackageName
             anyBusy = globalBusy
@@ -876,8 +955,7 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
             val splitTag = if (item.splitApkCount > 0) " · Split(${item.splitApkCount + 1})" else ""
             holder.tvPackageInfo.text = "${item.packageName} · v${item.versionName}$splitTag"
 
-            val icon = runCatching { packageManager.getApplicationIcon(item.packageName) }.getOrNull()
-            holder.ivAppIcon.setImageDrawable(icon)
+            iconLoader.bind(holder.ivAppIcon, item.packageName)
 
             if (item.installedCloneCount > 0) {
                 holder.tvInstalledClonesBadge.visibility = View.VISIBLE
@@ -901,6 +979,11 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
             }
         }
 
+        override fun onViewRecycled(holder: ViewHolder) {
+            iconLoader.cancel(holder.ivAppIcon)
+            super.onViewRecycled(holder)
+        }
+
         class ViewHolder(view: View) : RecyclerView.ViewHolder(view) {
             val ivAppIcon: ImageView = view.findViewById(R.id.ivAppIcon)
             val tvAppName: TextView = view.findViewById(R.id.tvAppName)
@@ -912,6 +995,7 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
     }
 
     companion object {
+        private const val TAG = "InfiniteCloner"
         private const val SHIZUKU_PERMISSION_REQUEST_CODE = 1005
     }
 }

@@ -1,6 +1,5 @@
 package com.infinitecloner.manager
 
-import android.content.pm.PackageManager
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
@@ -25,7 +24,7 @@ internal interface CloneGroupActions {
 }
 
 internal class InstalledCloneGroupAdapter(
-    private val packageManager: PackageManager,
+    private val iconLoader: AndroidAppIconLoader,
     private val actions: CloneGroupActions,
 ) : RecyclerView.Adapter<InstalledCloneGroupAdapter.GroupViewHolder>() {
 
@@ -33,6 +32,7 @@ internal class InstalledCloneGroupAdapter(
     private var busy: Boolean = false
 
     fun submit(newGroups: List<InstalledCloneGroup>, isBusy: Boolean) {
+        if (groups == newGroups && busy == isBusy) return
         groups = newGroups
         busy = isBusy
         notifyDataSetChanged()
@@ -57,11 +57,21 @@ internal class InstalledCloneGroupAdapter(
         }
         holder.tvMeta.text = "$versionPart · 共 ${group.clones.size} 个分身 · ${group.sourcePackageName}"
 
-        val sourceIcon = runCatching { packageManager.getApplicationIcon(group.sourcePackageName) }.getOrNull()
-            ?: group.clones.firstOrNull()?.let { first ->
-                runCatching { packageManager.getApplicationIcon(first.clonePackageName) }.getOrNull()
-            }
-        holder.ivSourceIcon.setImageDrawable(sourceIcon)
+        val primaryIconPkg = if (group.isSourceInstalled) {
+            group.sourcePackageName
+        } else {
+            group.clones.firstOrNull()?.clonePackageName ?: group.sourcePackageName
+        }
+        val fallbackIconPkg = if (group.isSourceInstalled) {
+            group.clones.firstOrNull()?.clonePackageName
+        } else {
+            null
+        }
+        iconLoader.bind(
+            imageView = holder.ivSourceIcon,
+            primaryPackageName = primaryIconPkg,
+            fallbackPackageName = fallbackIconPkg,
+        )
 
         holder.btnAddClone.isEnabled = !busy && group.isSourceInstalled
         holder.btnAddClone.setOnClickListener { actions.onAddClone(group) }
@@ -106,11 +116,24 @@ internal class InstalledCloneGroupAdapter(
         }
 
         val inflater = LayoutInflater.from(holder.itemView.context)
+        cancelChildCloneIcons(holder.clonesContainer)
         holder.clonesContainer.removeAllViews()
         group.clones.forEachIndexed { idx, clone ->
             val row = inflater.inflate(R.layout.item_installed_clone, holder.clonesContainer, false)
             bindCloneRow(row, clone, group.isSourceInstalled, isLast = idx == group.clones.lastIndex)
             holder.clonesContainer.addView(row)
+        }
+    }
+
+    override fun onViewRecycled(holder: GroupViewHolder) {
+        iconLoader.cancel(holder.ivSourceIcon)
+        cancelChildCloneIcons(holder.clonesContainer)
+        super.onViewRecycled(holder)
+    }
+
+    private fun cancelChildCloneIcons(container: LinearLayout) {
+        for (i in 0 until container.childCount) {
+            container.getChildAt(i)?.findViewById<ImageView>(R.id.ivCloneIcon)?.let(iconLoader::cancel)
         }
     }
 
@@ -132,8 +155,10 @@ internal class InstalledCloneGroupAdapter(
         val btnUninstall = row.findViewById<Button>(R.id.btnCloneUninstall)
         val divider = row.findViewById<View>(R.id.viewCloneDivider)
 
-        val cloneIcon = runCatching { packageManager.getApplicationIcon(clone.clonePackageName) }.getOrNull()
-        ivIcon.setImageDrawable(cloneIcon)
+        iconLoader.bind(
+            imageView = ivIcon,
+            primaryPackageName = clone.clonePackageName,
+        )
 
         tvSlot.text = "槽位 #${clone.slotNumber}"
         val remarkSuffix = clone.remark?.takeIf { it.isNotBlank() && it != clone.displayName }?.let { "（备注：$it）" }.orEmpty()

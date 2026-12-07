@@ -588,6 +588,90 @@ class CloneOrchestratorTest {
     }
 
     @Test
+    fun countsOccupiedCloneSlotsFromCloneSubsetAcrossLargeCatalogAndIgnoresInvalidOrOrphanClones() {
+        val sharedCompatApk = createDummyApk("shared_compat.apk", entries = listOf("classes.dex", "lib/arm64-v8a/liba.so"))
+        val dummyCloneApk = createDummyApk("slot_count_clone.apk", entries = listOf("classes.dex"))
+        val stubFixture = loadStubTemplateFixture()
+
+        val apps = mutableListOf<InstalledSourceApp>()
+        // 300 system packages + 250 third-party source apps
+        for (i in 1..300) {
+            apps += InstalledSourceApp(
+                packageName = "com.android.system$i",
+                displayName = "System $i",
+                versionName = "15",
+                versionCode = 35L,
+                baseApkPath = sharedCompatApk,
+                isSystemApp = true,
+            )
+        }
+        for (i in 1..250) {
+            apps += InstalledSourceApp(
+                packageName = "com.example.app$i",
+                displayName = "App $i",
+                versionName = "1.0.$i",
+                versionCode = i.toLong(),
+                baseApkPath = sharedCompatApk,
+                isSystemApp = false,
+            )
+        }
+        // Clones for app1 (#1, #4, #9), app2 (#2, #5), an orphan clone, and malformed clone-prefixed packages
+        for (slot in listOf(1, 4, 9)) {
+            apps += InstalledSourceApp(
+                packageName = CloneOrchestrator.buildClonePackageName("com.example.app1", slot),
+                displayName = "App 1 #$slot",
+                versionName = "1.0.0",
+                versionCode = 1L,
+                baseApkPath = dummyCloneApk,
+            )
+        }
+        for (slot in listOf(2, 5)) {
+            apps += InstalledSourceApp(
+                packageName = CloneOrchestrator.buildClonePackageName("com.example.app2", slot),
+                displayName = "App 2 #$slot",
+                versionName = "1.0.0",
+                versionCode = 1L,
+                baseApkPath = dummyCloneApk,
+            )
+        }
+        apps += InstalledSourceApp(
+            packageName = CloneOrchestrator.buildClonePackageName("com.uninstalled.orphan", 1),
+            displayName = "Orphan #1",
+            versionName = "1.0.0",
+            versionCode = 1L,
+            baseApkPath = dummyCloneApk,
+        )
+        apps += InstalledSourceApp(
+            packageName = "${CloneOrchestrator.buildClonePackagePrefix("com.example.app1")}.s0",
+            displayName = "Invalid Slot Zero",
+            versionName = "1.0.0",
+            versionCode = 1L,
+            baseApkPath = dummyCloneApk,
+        )
+        apps += InstalledSourceApp(
+            packageName = "${CloneOrchestrator.buildClonePackagePrefix("com.example.app1")}.sabc",
+            displayName = "Invalid Non-Numeric Slot",
+            versionName = "1.0.0",
+            versionCode = 1L,
+            baseApkPath = dummyCloneApk,
+        )
+
+        val orchestrator = CloneOrchestrator(
+            platformGateway = FakeClonePlatformGateway(apps = apps),
+            storageDir = tempFolder.newFolder("slot_count_catalog_storage"),
+            stubTemplateApkProvider = { stubFixture },
+        )
+
+        val snapshot = orchestrator.loadWorkspaceSnapshot()
+        assertEquals(250, snapshot.sourceApps.size)
+        val byPkg = snapshot.sourceApps.associateBy { it.packageName }
+        assertEquals(3, byPkg.getValue("com.example.app1").installedCloneCount)
+        assertEquals(2, byPkg.getValue("com.example.app2").installedCloneCount)
+        assertEquals(0, byPkg.getValue("com.example.app3").installedCloneCount)
+        assertEquals(0, byPkg.getValue("com.example.app250").installedCloneCount)
+    }
+
+    @Test
     fun compositesHighContrastSlotBadgeOntoSourceIconAndEmbedsValidPngInSignedApk() {
         val sourceApk = createDummyApk("icon_source.apk", entries = listOf("classes.dex"))
         val stubFixture = loadStubTemplateFixture()
