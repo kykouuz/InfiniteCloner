@@ -107,8 +107,6 @@ class AndroidPlatformGateway(
                 requestedPermissions = pkgInfo.requestedPermissions?.toList().orEmpty(),
                 foregroundServiceTypes = fgsMask,
                 signingCertificateSha256 = certSha256,
-                baseApkPath = appInfo.sourceDir?.let(::File),
-                splitApkPaths = appInfo.splitSourceDirs?.map(::File),
             )
         }
     }

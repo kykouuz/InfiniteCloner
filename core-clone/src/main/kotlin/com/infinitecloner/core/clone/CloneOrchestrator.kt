@@ -1399,7 +1399,7 @@ class CloneOrchestrator(
         fun buildClonePackageName(sourcePackageName: String, slotNumber: Int): String =
             "${buildClonePackagePrefix(sourcePackageName)}.s$slotNumber"
 
-        internal fun isInfiniteClonerPackage(packageName: String): Boolean {
+        fun isInfiniteClonerPackage(packageName: String): Boolean {
             return packageName == MANAGER_PACKAGE_NAME ||
                 packageName == STUB_TEMPLATE_PACKAGE ||
                 packageName.startsWith(CLONE_PACKAGE_PREFIX)

@@ -30,11 +30,13 @@ internal class InstalledCloneGroupAdapter(
 
     private var groups: List<InstalledCloneGroup> = emptyList()
     private var busy: Boolean = false
+    private var lastIconRevision: Long = -1L
 
-    fun submit(newGroups: List<InstalledCloneGroup>, isBusy: Boolean) {
-        if (groups == newGroups && busy == isBusy) return
+    fun submit(newGroups: List<InstalledCloneGroup>, isBusy: Boolean, iconRevision: Long) {
+        if (groups == newGroups && busy == isBusy && lastIconRevision == iconRevision) return
         groups = newGroups
         busy = isBusy
+        lastIconRevision = iconRevision
         notifyDataSetChanged()
     }
 

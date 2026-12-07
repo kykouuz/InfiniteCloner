@@ -1,15 +1,10 @@
 package com.infinitecloner.manager
 
-import android.content.BroadcastReceiver
-import android.content.Context
 import android.content.Intent
-import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.os.Bundle
-import android.os.SystemClock
 import android.text.Editable
 import android.text.TextWatcher
-import android.util.Log
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
@@ -21,7 +16,6 @@ import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
-import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
@@ -37,7 +31,6 @@ import com.infinitecloner.core.clone.IncompatibleSourceAppException
 import com.infinitecloner.core.clone.InstallMode
 import com.infinitecloner.core.clone.InstalledCloneGroup
 import com.infinitecloner.core.clone.InstalledCloneInfo
-import com.infinitecloner.core.clone.ManagerWorkspaceSnapshot
 import com.infinitecloner.core.clone.ShizukuStatus
 import com.infinitecloner.core.clone.SourceAppCatalogItem
 import com.infinitecloner.manager.shizuku.ShizukuApkInstaller
@@ -59,7 +52,6 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
     private lateinit var shizukuInstaller: ShizukuApkInstaller
     private lateinit var orchestrator: CloneOrchestrator
     private lateinit var iconLoader: AndroidAppIconLoader
-    private var packageChangeReceiver: BroadcastReceiver? = null
 
     private lateinit var tvHeaderSummary: TextView
     private lateinit var tvShizukuStatus: TextView
@@ -91,8 +83,6 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
     private var isOpeningDialog: Boolean = false
     private var hasCompletedInitialLoad: Boolean = false
     private var loadStateJob: Job? = null
-    private var previousSourceVersions: Map<String, Long> = emptyMap()
-    private var previousCloneSignatures: Map<String, Pair<Int, String>> = emptyMap()
 
     private val binderReceivedListener = Shizuku.OnBinderReceivedListener {
         runOnUiThread { if (!isDestroyed) updateShizukuStatusUi() }
@@ -128,7 +118,11 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
             privilegedInstaller = shizukuInstaller,
         )
         iconLoader = AndroidAppIconLoader(this)
-        registerPackageChangeReceiver()
+        iconLoader.observePackageChanges {
+            if (!isFinishing && !isDestroyed && hasCompletedInitialLoad) {
+                applyCurrentTabFilter()
+            }
+        }
 
         tvHeaderSummary = findViewById(R.id.tvHeaderSummary)
         tvShizukuStatus = findViewById(R.id.tvShizukuStatus)
@@ -239,8 +233,6 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
 
     override fun onDestroy() {
         loadStateJob?.cancel()
-        packageChangeReceiver?.let { runCatching { unregisterReceiver(it) } }
-        packageChangeReceiver = null
         iconLoader.shutdown()
         AppForegroundTracker.onActivityDestroyed(this)
         SystemInstallResultReceiver.clearForegroundActivity(this)
@@ -321,22 +313,16 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
         }
         loadStateJob?.cancel()
         loadStateJob = lifecycleScope.launch {
-            val startMs = SystemClock.elapsedRealtime()
             val snapshot = withContext(Dispatchers.IO) {
                 orchestrator.loadWorkspaceSnapshot()
             }
-            val elapsedMs = SystemClock.elapsedRealtime() - startMs
             if (isFinishing || isDestroyed) return@launch
             hasCompletedInitialLoad = true
-            invalidateChangedPackageIcons(snapshot)
+            iconLoader.invalidateChangedPackages(snapshot)
             allCloneGroups = snapshot.cloneGroups
             allSourceApps = snapshot.sourceApps
 
             val totalClones = snapshot.cloneGroups.sumOf { it.clones.size }
-            Log.i(
-                TAG,
-                "Workspace scan finished in ${elapsedMs}ms: sourceApps=${snapshot.sourceApps.size}, cloneGroups=${snapshot.cloneGroups.size}, clones=$totalClones",
-            )
             val pendingUpgradeGroups = snapshot.cloneGroups.count { it.needsOverlayUpgrade }
             val incompatibleCount = snapshot.sourceApps.count { !it.canCreateClone }
 
@@ -381,7 +367,7 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
                         }
                 }
             }
-            cloneGroupAdapter.submit(filteredGroups, isBusy = isBusy)
+            cloneGroupAdapter.submit(filteredGroups, isBusy = isBusy, iconRevision = iconLoader.revision())
 
             if (allCloneGroups.isEmpty() && trimmed.isEmpty()) {
                 layoutEmptyClones.visibility = View.VISIBLE
@@ -413,7 +399,12 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
                         it.packageName.lowercase().contains(trimmed)
                 }
             }
-            sourceAdapter.submit(filteredSources, busySourcePackageName, globalBusy = isBusy)
+            sourceAdapter.submit(
+                newItems = filteredSources,
+                busyPackageName = busySourcePackageName,
+                globalBusy = isBusy,
+                iconRevision = iconLoader.revision(),
+            )
 
             if (!isBusy) {
                 tvStatusBar.text = when {
@@ -675,7 +666,7 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
                 if (isFinishing || isDestroyed) return@launch
                 BatchCreateDialogHelper.show(
                     activity = this@MainActivity,
-                    iconLoader = iconLoader,
+                    packageManager = packageManager,
                     item = item,
                     occupiedSlots = occupiedSlots,
                     installMode = orchestrator.currentInstallMode(),
@@ -879,51 +870,6 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
         else -> "系统标准确认"
     }
 
-    private fun registerPackageChangeReceiver() {
-        val receiver = object : BroadcastReceiver() {
-            override fun onReceive(context: Context?, intent: Intent?) {
-                PackageIconInvalidator.onPackageBroadcast(
-                    action = intent?.action,
-                    packageName = intent?.data?.schemeSpecificPart,
-                    invalidate = iconLoader::invalidatePackage,
-                )
-            }
-        }
-        val filter = IntentFilter().apply {
-            addAction(Intent.ACTION_PACKAGE_ADDED)
-            addAction(Intent.ACTION_PACKAGE_REPLACED)
-            addAction(Intent.ACTION_PACKAGE_REMOVED)
-            addAction(Intent.ACTION_PACKAGE_FULLY_REMOVED)
-            addAction(Intent.ACTION_PACKAGE_CHANGED)
-            addDataScheme("package")
-        }
-        ContextCompat.registerReceiver(this, receiver, filter, ContextCompat.RECEIVER_EXPORTED)
-        packageChangeReceiver = receiver
-    }
-
-    private fun invalidateChangedPackageIcons(snapshot: ManagerWorkspaceSnapshot) {
-        val nextSourceVersions = snapshot.sourceApps.associate { it.packageName to it.versionCode }
-        invalidateRemovedOrChangedKeys(previousSourceVersions, nextSourceVersions)
-        previousSourceVersions = nextSourceVersions
-
-        val nextCloneSignatures = snapshot.cloneGroups
-            .flatMap { it.clones }
-            .associate { it.clonePackageName to (it.seedVersion to it.displayName) }
-        invalidateRemovedOrChangedKeys(previousCloneSignatures, nextCloneSignatures)
-        previousCloneSignatures = nextCloneSignatures
-    }
-
-    private fun <T> invalidateRemovedOrChangedKeys(
-        previous: Map<String, T>,
-        next: Map<String, T>,
-    ) {
-        for ((pkg, prevValue) in previous) {
-            if (next[pkg] != prevValue) {
-                iconLoader.invalidatePackage(pkg)
-            }
-        }
-    }
-
     private class SourceAppAdapter(
         private val iconLoader: AndroidAppIconLoader,
         private val onCreateClick: (SourceAppCatalogItem) -> Unit,
@@ -932,12 +878,25 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
         private var items: List<SourceAppCatalogItem> = emptyList()
         private var busyPackage: String? = null
         private var anyBusy: Boolean = false
+        private var lastIconRevision: Long = -1L
 
-        fun submit(newItems: List<SourceAppCatalogItem>, busyPackageName: String?, globalBusy: Boolean) {
-            if (items == newItems && busyPackage == busyPackageName && anyBusy == globalBusy) return
+        fun submit(
+            newItems: List<SourceAppCatalogItem>,
+            busyPackageName: String?,
+            globalBusy: Boolean,
+            iconRevision: Long,
+        ) {
+            if (items == newItems &&
+                busyPackage == busyPackageName &&
+                anyBusy == globalBusy &&
+                lastIconRevision == iconRevision
+            ) {
+                return
+            }
             items = newItems
             busyPackage = busyPackageName
             anyBusy = globalBusy
+            lastIconRevision = iconRevision
             notifyDataSetChanged()
         }
 
@@ -995,7 +954,6 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
     }
 
     companion object {
-        private const val TAG = "InfiniteCloner"
         private const val SHIZUKU_PERMISSION_REQUEST_CODE = 1005
     }
 }

@@ -144,6 +144,47 @@ class AppIconLoaderTest {
     }
 
     @Test
+    fun doesNotServeFallbackCloneIconFromCacheWhenPrimarySourceIconWasEvictedOrInvalidated() {
+        val cache = AppIconLruCache<FakeBitmap>(maxWeight = 1_024) { it.weightKb }
+        val updatedSourceIcon = FakeBitmap("updated-source", weightKb = 64)
+        val badgedCloneIcon = FakeBitmap("badged-clone-s1", weightKb = 64)
+        val bgQueue = ManualQueueExecutor()
+        val mainQueue = ManualQueueExecutor()
+
+        cache.put("com.infinitecloner.clone.via.s1", badgedCloneIcon)
+
+        val coordinator = AsyncIconCoordinator(
+            cache = cache,
+            decodeIcon = { pkg ->
+                when (pkg) {
+                    "mark.via" -> updatedSourceIcon
+                    "com.infinitecloner.clone.via.s1" -> badgedCloneIcon
+                    else -> null
+                }
+            },
+            backgroundExecutor = bgQueue,
+            mainDispatcher = mainQueue::execute,
+        )
+
+        val headerTarget = RecordingIconTarget()
+        coordinator.bind(
+            target = headerTarget,
+            primaryPackageName = "mark.via",
+            fallbackPackageName = "com.infinitecloner.clone.via.s1",
+        )
+
+        // Must NOT synchronously bind the cached badged clone icon while source icon needs reloading
+        assertNull(headerTarget.displayedIcon)
+        assertEquals(1, headerTarget.placeholderCount)
+
+        bgQueue.drainAll()
+        mainQueue.drainAll()
+
+        assertSame(updatedSourceIcon, headerTarget.displayedIcon)
+        assertSame(updatedSourceIcon, cache.get("mark.via"))
+    }
+
+    @Test
     fun lruCacheEvictsLeastRecentlyUsedEntriesWithinWeightBudget() {
         val cache = AppIconLruCache<FakeBitmap>(maxWeight = 100) { it.weightKb }
         val iconA = FakeBitmap("a", weightKb = 40)
@@ -198,12 +239,15 @@ class AppIconLoaderTest {
         assertSame(iconV1, cache.get("mark.via"))
 
         // Package replacement invalidates cache and subsequent bind loads v2 without placeholder flicker on same target
+        val beforeInvalidateRevision = coordinator.revision()
         version = 2
-        PackageIconInvalidator.onPackageBroadcast(
+        val invalidated = PackageIconInvalidator.onPackageBroadcast(
             action = "android.intent.action.PACKAGE_REPLACED",
             packageName = "mark.via",
             invalidate = coordinator::invalidatePackage,
         )
+        assertTrue(invalidated)
+        assertTrue(coordinator.revision() > beforeInvalidateRevision)
         assertNull(cache.get("mark.via"))
 
         coordinator.bind(target, "mark.via")

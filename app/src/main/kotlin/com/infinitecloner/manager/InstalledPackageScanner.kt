@@ -18,8 +18,6 @@ internal data class DetailedInstalledPackage(
     val requestedPermissions: List<String>,
     val foregroundServiceTypes: Int,
     val signingCertificateSha256: String?,
-    val baseApkPath: File? = null,
-    val splitApkPaths: List<File>? = null,
 )
 
 internal interface InstalledPackageDataSource {
@@ -46,11 +44,7 @@ internal object InstalledPackageScanner {
             val isClone = pkg.startsWith(CloneOrchestrator.CLONE_PACKAGE_PREFIX)
             if (!isClone) {
                 if (entry.isSystemFlagSet) continue
-                if (pkg == CloneOrchestrator.MANAGER_PACKAGE_NAME ||
-                    pkg == CloneOrchestrator.STUB_TEMPLATE_PACKAGE
-                ) {
-                    continue
-                }
+                if (CloneOrchestrator.isInfiniteClonerPackage(pkg)) continue
                 if (pkg !in launchablePackages) continue
             }
 
@@ -64,8 +58,8 @@ internal object InstalledPackageScanner {
                 displayName = details.displayName,
                 versionName = entry.versionName,
                 versionCode = entry.versionCode,
-                baseApkPath = details.baseApkPath ?: File(sourceDir),
-                splitApkPaths = details.splitApkPaths ?: entry.splitSourceDirs.map(::File),
+                baseApkPath = File(sourceDir),
+                splitApkPaths = entry.splitSourceDirs.map(::File),
                 requestedPermissions = details.requestedPermissions,
                 foregroundServiceTypes = details.foregroundServiceTypes,
                 isSystemApp = false,

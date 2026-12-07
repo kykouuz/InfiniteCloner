@@ -1,13 +1,17 @@
 package com.infinitecloner.manager
 
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.os.Handler
 import android.os.Looper
 import android.widget.ImageView
+import androidx.core.content.ContextCompat
+import com.infinitecloner.core.clone.ManagerWorkspaceSnapshot
 import java.lang.ref.WeakReference
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
@@ -101,6 +105,9 @@ internal class AsyncIconCoordinator<V : Any>(
     private val mainDispatcher: (Runnable) -> Unit,
 ) {
     private val tokenSeq = AtomicLong(0L)
+    private val cacheRevision = AtomicLong(0L)
+
+    fun revision(): Long = cacheRevision.get()
 
     fun bind(
         target: IconBindTarget<V>,
@@ -118,10 +125,11 @@ internal class AsyncIconCoordinator<V : Any>(
         state.token.set(token)
         state.requestKey = requestKey
 
-        val cached = cache.get(primaryPackageName)
-            ?: fallbackPackageName?.let { cache.get(it) }
-        if (cached != null) {
-            target.showIcon(cached)
+        // Fast-path synchronous hit checks only primaryPackageName so an invalidated or evicted
+        // source icon never falls back prematurely to a cached badged clone icon.
+        val cachedPrimary = cache.get(primaryPackageName)
+        if (cachedPrimary != null) {
+            target.showIcon(cachedPrimary)
             return
         }
 
@@ -160,11 +168,13 @@ internal class AsyncIconCoordinator<V : Any>(
     fun invalidatePackage(packageName: String) {
         if (packageName.isNotBlank()) {
             cache.remove(packageName)
+            cacheRevision.incrementAndGet()
         }
     }
 
     fun clearCache() {
         cache.clear()
+        cacheRevision.incrementAndGet()
     }
 
     private fun loadOrGetCached(packageName: String): V? {
@@ -184,14 +194,23 @@ internal object PackageIconInvalidator {
         Intent.ACTION_PACKAGE_CHANGED,
     )
 
+    fun buildPackageChangeFilter(): IntentFilter = IntentFilter().apply {
+        for (action in INVALIDATING_ACTIONS) {
+            addAction(action)
+        }
+        addDataScheme("package")
+    }
+
     fun onPackageBroadcast(
         action: String?,
         packageName: String?,
         invalidate: (String) -> Unit,
-    ) {
+    ): Boolean {
         if (action in INVALIDATING_ACTIONS && !packageName.isNullOrBlank()) {
             invalidate(packageName)
+            return true
         }
+        return false
     }
 }
 
@@ -199,6 +218,7 @@ internal class AndroidAppIconLoader(
     context: Context,
     private val packageManager: PackageManager = context.packageManager,
 ) {
+    private val appContext = context.applicationContext ?: context
     private val maxIconSizePx = (context.resources.displayMetrics.density * 48f).toInt().coerceIn(96, 192)
     private val cacheMaxKb = (Runtime.getRuntime().maxMemory() / 1024L / 8L).toInt().coerceIn(4 * 1024, 16 * 1024)
     private val cache = AppIconLruCache<Bitmap>(maxWeight = cacheMaxKb) { bitmap ->
@@ -216,6 +236,10 @@ internal class AndroidAppIconLoader(
     @Volatile
     private var isShutDown = false
 
+    private var packageChangeReceiver: BroadcastReceiver? = null
+    private var previousSourceVersions: Map<String, Long> = emptyMap()
+    private var previousCloneSignatures: Map<String, CloneIconSignature> = emptyMap()
+
     private val coordinator = AsyncIconCoordinator(
         cache = cache,
         decodeIcon = { pkg -> decodePackageBitmap(pkg) },
@@ -230,6 +254,43 @@ internal class AndroidAppIconLoader(
             }
         },
     )
+
+    fun revision(): Long = coordinator.revision()
+
+    fun observePackageChanges(onInvalidated: () -> Unit) {
+        if (packageChangeReceiver != null || isShutDown) return
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                val invalidated = PackageIconInvalidator.onPackageBroadcast(
+                    action = intent?.action,
+                    packageName = intent?.data?.schemeSpecificPart,
+                    invalidate = ::invalidatePackage,
+                )
+                if (invalidated && !isShutDown) {
+                    onInvalidated()
+                }
+            }
+        }
+        ContextCompat.registerReceiver(
+            appContext,
+            receiver,
+            PackageIconInvalidator.buildPackageChangeFilter(),
+            ContextCompat.RECEIVER_EXPORTED,
+        )
+        packageChangeReceiver = receiver
+    }
+
+    fun invalidateChangedPackages(snapshot: ManagerWorkspaceSnapshot) {
+        val nextSourceVersions = snapshot.sourceApps.associate { it.packageName to it.versionCode }
+        invalidateRemovedOrChangedKeys(previousSourceVersions, nextSourceVersions)
+        previousSourceVersions = nextSourceVersions
+
+        val nextCloneSignatures = snapshot.cloneGroups
+            .flatMap { it.clones }
+            .associate { it.clonePackageName to CloneIconSignature(it.seedVersion, it.displayName) }
+        invalidateRemovedOrChangedKeys(previousCloneSignatures, nextCloneSignatures)
+        previousCloneSignatures = nextCloneSignatures
+    }
 
     fun bind(
         imageView: ImageView,
@@ -256,9 +317,22 @@ internal class AndroidAppIconLoader(
 
     fun shutdown() {
         isShutDown = true
+        packageChangeReceiver?.let { runCatching { appContext.unregisterReceiver(it) } }
+        packageChangeReceiver = null
         mainHandler.removeCallbacksAndMessages(null)
         executor.shutdownNow()
         coordinator.clearCache()
+    }
+
+    private fun <T> invalidateRemovedOrChangedKeys(
+        previous: Map<String, T>,
+        next: Map<String, T>,
+    ) {
+        for ((pkg, prevValue) in previous) {
+            if (next[pkg] != prevValue) {
+                invalidatePackage(pkg)
+            }
+        }
     }
 
     private fun obtainTarget(imageView: ImageView): ImageViewIconTarget {
@@ -291,6 +365,11 @@ internal class AndroidAppIconLoader(
             bitmap
         }.getOrNull()
     }
+
+    private data class CloneIconSignature(
+        val seedVersion: Int,
+        val displayName: String,
+    )
 
     private class ImageViewIconTarget(
         private val imageView: ImageView,

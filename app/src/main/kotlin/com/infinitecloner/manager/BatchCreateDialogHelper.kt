@@ -1,6 +1,7 @@
 package com.infinitecloner.manager
 
 import android.app.Activity
+import android.content.pm.PackageManager
 import android.text.Editable
 import android.text.TextWatcher
 import android.view.LayoutInflater
@@ -17,7 +18,7 @@ internal object BatchCreateDialogHelper {
 
     fun show(
         activity: Activity,
-        iconLoader: AndroidAppIconLoader,
+        packageManager: PackageManager,
         item: SourceAppCatalogItem,
         occupiedSlots: Set<Int>,
         installMode: InstallMode,
@@ -33,7 +34,7 @@ internal object BatchCreateDialogHelper {
         val etRemark = dialogView.findViewById<EditText>(R.id.etCustomRemark)
         val tvTitlePreview = dialogView.findViewById<TextView>(R.id.tvTitlePreview)
 
-        iconLoader.bind(ivIcon, item.packageName)
+        ivIcon.setImageDrawable(runCatching { packageManager.getApplicationIcon(item.packageName) }.getOrNull())
         tvName.text = item.displayName
         tvPkg.text = "${item.packageName} · v${item.versionName}"
 
@@ -106,9 +107,6 @@ internal object BatchCreateDialogHelper {
                 dialog.dismiss()
                 onConfirm(count, remark)
             }
-        }
-        dialog.setOnDismissListener {
-            iconLoader.cancel(ivIcon)
         }
         dialog.show()
     }
