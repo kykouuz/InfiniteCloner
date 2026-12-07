@@ -3,7 +3,6 @@ package com.infinitecloner.manager
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
-import android.widget.Button
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -90,7 +89,7 @@ internal class InstalledCloneGroupAdapter(
             holder.tvSourceMissing.visibility = View.GONE
             if (group.needsOverlayUpgrade) {
                 holder.layoutUpgradeBanner.visibility = View.VISIBLE
-                holder.layoutUpgradeBanner.setBackgroundColor(0xFFFEF3C7.toInt())
+                holder.layoutUpgradeBanner.setBackgroundResource(R.drawable.bg_banner_amber)
                 holder.tvUpgradeHint.setTextColor(0xFF92400E.toInt())
                 val addedPermCount = group.clones.flatMap { it.addedPermissions }.distinct().size
                 val hasNewFgs = group.clones.any { it.addedForegroundServiceTypes != 0 }
@@ -106,7 +105,7 @@ internal class InstalledCloneGroupAdapter(
                 holder.btnOverlayUpgrade.setOnClickListener { actions.onUpgradeGroup(group) }
             } else if (group.hasVersionUpdate) {
                 holder.layoutUpgradeBanner.visibility = View.VISIBLE
-                holder.layoutUpgradeBanner.setBackgroundColor(0xFFEFF6FF.toInt())
+                holder.layoutUpgradeBanner.setBackgroundResource(R.drawable.bg_banner_info)
                 holder.tvUpgradeHint.setTextColor(0xFF1E3A8A.toInt())
                 holder.tvUpgradeHint.text =
                     "正版已更新至 v${group.sourceVersionName.orEmpty()}（常规更新自动热加载，也可一键同步壳版本）"
@@ -150,11 +149,11 @@ internal class InstalledCloneGroupAdapter(
         val tvName = row.findViewById<TextView>(R.id.tvCloneDisplayName)
         val tvProfile = row.findViewById<TextView>(R.id.tvCloneProfileDigest)
         val tvSync = row.findViewById<TextView>(R.id.tvCloneSyncStatus)
-        val btnLaunch = row.findViewById<Button>(R.id.btnCloneLaunch)
-        val btnKeepAlive = row.findViewById<Button>(R.id.btnCloneKeepAlive)
-        val btnRemark = row.findViewById<Button>(R.id.btnCloneRemark)
-        val btnReset = row.findViewById<Button>(R.id.btnCloneReset)
-        val btnUninstall = row.findViewById<Button>(R.id.btnCloneUninstall)
+        val btnLaunch = row.findViewById<TextView>(R.id.btnCloneLaunch)
+        val btnKeepAlive = row.findViewById<TextView>(R.id.btnCloneKeepAlive)
+        val btnRemark = row.findViewById<TextView>(R.id.btnCloneRemark)
+        val btnReset = row.findViewById<TextView>(R.id.btnCloneReset)
+        val btnUninstall = row.findViewById<TextView>(R.id.btnCloneUninstall)
         val divider = row.findViewById<View>(R.id.viewCloneDivider)
 
         iconLoader.bind(
@@ -213,12 +212,12 @@ internal class InstalledCloneGroupAdapter(
         val ivSourceIcon: ImageView = view.findViewById(R.id.ivGroupSourceIcon)
         val tvSourceName: TextView = view.findViewById(R.id.tvGroupSourceName)
         val tvMeta: TextView = view.findViewById(R.id.tvGroupMeta)
-        val btnAddClone: Button = view.findViewById(R.id.btnGroupAddClone)
-        val btnUninstallAll: Button = view.findViewById(R.id.btnGroupUninstallAll)
+        val btnAddClone: TextView = view.findViewById(R.id.btnGroupAddClone)
+        val btnUninstallAll: TextView = view.findViewById(R.id.btnGroupUninstallAll)
         val tvSourceMissing: TextView = view.findViewById(R.id.tvGroupSourceMissing)
         val layoutUpgradeBanner: LinearLayout = view.findViewById(R.id.layoutGroupUpgradeBanner)
         val tvUpgradeHint: TextView = view.findViewById(R.id.tvGroupUpgradeHint)
-        val btnOverlayUpgrade: Button = view.findViewById(R.id.btnGroupOverlayUpgrade)
+        val btnOverlayUpgrade: TextView = view.findViewById(R.id.btnGroupOverlayUpgrade)
         val clonesContainer: LinearLayout = view.findViewById(R.id.layoutGroupClonesContainer)
     }
 }

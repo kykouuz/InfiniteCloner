@@ -32,8 +32,12 @@
     <string name="edit_remark_hint">输入新备注（留空将恢复默认“源应用名 #槽位”）</string>
     <string name="edit_remark_notice">将以同一本机独享签名免卸载原地覆盖安装，完整保留原有本地登录数据与虚拟设备档案。</string>
     <string name="confirm_save_remark">无损覆盖生效</string>
+    <string name="header_action_help">说明</string>
     <string name="header_action_diagnostics">诊断</string>
     <string name="header_action_settings">设置</string>
+    <string name="action_clear_search">清除搜索</string>
+    <string name="usage_guide_title">使用说明与能力边界</string>
+    <string name="usage_guide_body">• 请始终保留手机中的官方正版源应用不要卸载；升级正版后，常规更新会自动热加载，大版本新增权限时可一键无损覆盖升级。\n\n• 常规应用分身内请使用学号、手机号验证码或账号密码登录（不支持拉起主微信/QQ 快捷授权或跨应用跳转支付）。\n\n• 每个分身实例均绑定独立虚拟设备档案并完全独立运行，关闭分身管理器不影响分身正常使用。\n\n• 本机独享签名密钥备份与指纹详情可在右上角「设置」中查看与导出。</string>
     <string name="action_back">返回</string>
     <string name="settings_title">签名密钥与设置</string>
     <string name="settings_subtitle">本机独享持久化签名密钥备份与导入恢复</string>

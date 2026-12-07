@@ -2,36 +2,40 @@
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="#F5F7FB"
+    android:background="#F4F6FA"
     android:orientation="vertical">
 
     <LinearLayout
+        android:id="@+id/layoutSettingsHeader"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:background="#1D4ED8"
+        android:background="#F4F6FA"
         android:gravity="center_vertical"
         android:orientation="horizontal"
-        android:paddingStart="10dp"
+        android:paddingStart="16dp"
         android:paddingTop="12dp"
         android:paddingEnd="16dp"
-        android:paddingBottom="12dp">
+        android:paddingBottom="10dp">
 
-        <Button
+        <TextView
             android:id="@+id/btnSettingsBack"
-            style="?android:attr/buttonBarButtonStyle"
             android:layout_width="wrap_content"
-            android:layout_height="36dp"
-            android:minWidth="0dp"
-            android:paddingStart="8dp"
-            android:paddingEnd="10dp"
+            android:layout_height="32dp"
+            android:background="@drawable/bg_header_chip"
+            android:clickable="true"
+            android:focusable="true"
+            android:gravity="center"
+            android:paddingStart="12dp"
+            android:paddingEnd="12dp"
             android:text="@string/action_back"
-            android:textColor="#FFFFFF"
-            android:textSize="13sp" />
+            android:textColor="#334155"
+            android:textSize="12sp"
+            android:textStyle="bold" />
 
         <LinearLayout
             android:layout_width="0dp"
             android:layout_height="wrap_content"
-            android:layout_marginStart="4dp"
+            android:layout_marginStart="12dp"
             android:layout_weight="1"
             android:orientation="vertical">
 
@@ -39,7 +43,7 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:text="@string/settings_title"
-                android:textColor="#FFFFFF"
+                android:textColor="#0F172A"
                 android:textSize="18sp"
                 android:textStyle="bold" />
 
@@ -48,29 +52,35 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="2dp"
                 android:text="@string/settings_subtitle"
-                android:textColor="#DBEAFE"
+                android:textColor="#64748B"
                 android:textSize="11sp" />
         </LinearLayout>
     </LinearLayout>
 
     <ScrollView
+        android:id="@+id/scrollSettings"
         android:layout_width="match_parent"
         android:layout_height="0dp"
-        android:layout_weight="1">
+        android:layout_weight="1"
+        android:clipToPadding="false">
 
         <LinearLayout
+            android:id="@+id/layoutSettingsContent"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:orientation="vertical"
-            android:padding="16dp">
+            android:paddingStart="16dp"
+            android:paddingTop="4dp"
+            android:paddingEnd="16dp"
+            android:paddingBottom="24dp">
 
             <TextView
                 android:id="@+id/tvSettingsStatusBanner"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginBottom="12dp"
-                android:background="#ECFDF5"
-                android:padding="10dp"
+                android:background="@drawable/bg_banner_success"
+                android:padding="12dp"
                 android:textColor="#065F46"
                 android:textSize="12sp"
                 android:visibility="gone" />
@@ -78,15 +88,15 @@
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:background="#FFFFFF"
+                android:background="@drawable/bg_card_surface"
                 android:orientation="vertical"
-                android:padding="14dp">
+                android:padding="15dp">
 
                 <TextView
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:text="@string/settings_key_card_title"
-                    android:textColor="#111827"
+                    android:textColor="#0F172A"
                     android:textSize="15sp"
                     android:textStyle="bold" />
 
@@ -94,8 +104,8 @@
                     android:id="@+id/tvKeyShortDigest"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="6dp"
-                    android:background="#EEF2FF"
+                    android:layout_marginTop="8dp"
+                    android:background="@drawable/bg_badge_blue"
                     android:paddingStart="8dp"
                     android:paddingTop="3dp"
                     android:paddingEnd="8dp"
@@ -109,7 +119,7 @@
                     android:layout_height="wrap_content"
                     android:layout_marginTop="10dp"
                     android:text="SHA-256 证书指纹"
-                    android:textColor="#6B7280"
+                    android:textColor="#64748B"
                     android:textSize="11sp" />
 
                 <TextView
@@ -117,10 +127,10 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="4dp"
-                    android:background="#F9FAFB"
+                    android:background="@drawable/bg_subtle_panel"
                     android:fontFamily="monospace"
                     android:padding="10dp"
-                    android:textColor="#111827"
+                    android:textColor="#0F172A"
                     android:textIsSelectable="true"
                     android:textSize="12sp" />
 
@@ -129,7 +139,7 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="8dp"
-                    android:textColor="#4B5563"
+                    android:textColor="#475569"
                     android:textSize="11sp" />
 
                 <TextView
@@ -137,36 +147,41 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="10dp"
-                    android:background="#EFF6FF"
-                    android:padding="9dp"
+                    android:background="@drawable/bg_banner_info"
+                    android:padding="10dp"
                     android:textColor="#1E3A8A"
                     android:textSize="12sp" />
 
-                <Button
+                <TextView
                     android:id="@+id/btnCopyFingerprint"
-                    style="?android:attr/buttonBarButtonStyle"
                     android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="8dp"
-                    android:minHeight="36dp"
+                    android:layout_height="34dp"
+                    android:layout_marginTop="10dp"
+                    android:background="@drawable/bg_btn_tonal_primary"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:gravity="center"
+                    android:paddingStart="12dp"
+                    android:paddingEnd="12dp"
                     android:text="@string/settings_copy_fingerprint"
-                    android:textColor="#1D4ED8"
-                    android:textSize="12sp" />
+                    android:textColor="@color/selector_tonal_primary_text"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
             </LinearLayout>
 
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="12dp"
-                android:background="#FFFFFF"
+                android:background="@drawable/bg_card_surface"
                 android:orientation="vertical"
-                android:padding="14dp">
+                android:padding="15dp">
 
                 <TextView
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:text="@string/settings_backup_section_title"
-                    android:textColor="#111827"
+                    android:textColor="#0F172A"
                     android:textSize="15sp"
                     android:textStyle="bold" />
 
@@ -176,39 +191,51 @@
                     android:layout_marginTop="6dp"
                     android:lineSpacingExtra="2dp"
                     android:text="@string/settings_backup_guidance"
-                    android:textColor="#4B5563"
+                    android:textColor="#475569"
                     android:textSize="12sp" />
 
-                <Button
+                <TextView
                     android:id="@+id/btnExportKeyBackup"
                     android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
+                    android:layout_height="42dp"
                     android:layout_marginTop="14dp"
+                    android:background="@drawable/bg_btn_solid_primary"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:gravity="center"
                     android:text="@string/settings_export_button"
-                    android:textSize="13sp" />
+                    android:textColor="#FFFFFF"
+                    android:textSize="13sp"
+                    android:textStyle="bold" />
 
-                <Button
+                <TextView
                     android:id="@+id/btnImportKeyBackup"
                     android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
+                    android:layout_height="42dp"
                     android:layout_marginTop="8dp"
+                    android:background="@drawable/bg_btn_tonal_primary"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:gravity="center"
                     android:text="@string/settings_import_button"
-                    android:textSize="13sp" />
+                    android:textColor="@color/selector_tonal_primary_text"
+                    android:textSize="13sp"
+                    android:textStyle="bold" />
             </LinearLayout>
 
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="12dp"
-                android:background="#FFFFFF"
+                android:background="@drawable/bg_card_surface"
                 android:orientation="vertical"
-                android:padding="14dp">
+                android:padding="15dp">
 
                 <TextView
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:text="故障排查与日志提取"
-                    android:textColor="#111827"
+                    android:textColor="#0F172A"
                     android:textSize="15sp"
                     android:textStyle="bold" />
 
@@ -217,18 +244,24 @@
                     android:layout_height="wrap_content"
                     android:layout_marginTop="6dp"
                     android:text="汇总读取各分身实例记录的脱敏启动异常摘要与系统环境信息，一键复制用于排查加固或兼容性问题。"
-                    android:textColor="#4B5563"
+                    android:textColor="#475569"
                     android:textSize="12sp" />
 
-                <Button
+                <TextView
                     android:id="@+id/btnSettingsOpenDiagnostics"
-                    style="?android:attr/buttonBarButtonStyle"
                     android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="8dp"
+                    android:layout_height="36dp"
+                    android:layout_marginTop="10dp"
+                    android:background="@drawable/bg_btn_tonal_primary"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:gravity="center"
+                    android:paddingStart="14dp"
+                    android:paddingEnd="14dp"
                     android:text="@string/settings_open_diagnostics"
-                    android:textColor="#1D4ED8"
-                    android:textSize="13sp" />
+                    android:textColor="@color/selector_tonal_primary_text"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
             </LinearLayout>
         </LinearLayout>
     </ScrollView>

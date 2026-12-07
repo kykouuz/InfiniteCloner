@@ -2,11 +2,11 @@
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
-    android:layout_marginTop="6dp"
-    android:layout_marginBottom="8dp"
-    android:background="#FFFFFF"
+    android:layout_marginTop="5dp"
+    android:layout_marginBottom="7dp"
+    android:background="@drawable/bg_card_surface"
     android:orientation="vertical"
-    android:padding="12dp">
+    android:padding="13dp">
 
     <LinearLayout
         android:layout_width="match_parent"
@@ -34,7 +34,7 @@
                 android:layout_height="wrap_content"
                 android:ellipsize="end"
                 android:maxLines="1"
-                android:textColor="#111827"
+                android:textColor="#0F172A"
                 android:textSize="15sp"
                 android:textStyle="bold" />
 
@@ -45,33 +45,40 @@
                 android:layout_marginTop="2dp"
                 android:ellipsize="end"
                 android:maxLines="1"
-                android:textColor="#6B7280"
+                android:textColor="#64748B"
                 android:textSize="11sp" />
         </LinearLayout>
 
-        <Button
+        <TextView
             android:id="@+id/btnGroupAddClone"
-            style="?android:attr/buttonBarButtonStyle"
             android:layout_width="wrap_content"
-            android:layout_height="34dp"
-            android:minWidth="0dp"
-            android:paddingStart="8dp"
-            android:paddingEnd="8dp"
+            android:layout_height="30dp"
+            android:background="@drawable/bg_btn_tonal_primary"
+            android:clickable="true"
+            android:focusable="true"
+            android:gravity="center"
+            android:paddingStart="10dp"
+            android:paddingEnd="10dp"
             android:text="@string/action_group_add"
-            android:textColor="#1D4ED8"
-            android:textSize="12sp" />
+            android:textColor="@color/selector_tonal_primary_text"
+            android:textSize="12sp"
+            android:textStyle="bold" />
 
-        <Button
+        <TextView
             android:id="@+id/btnGroupUninstallAll"
-            style="?android:attr/buttonBarButtonStyle"
             android:layout_width="wrap_content"
-            android:layout_height="34dp"
-            android:minWidth="0dp"
-            android:paddingStart="8dp"
-            android:paddingEnd="8dp"
+            android:layout_height="30dp"
+            android:layout_marginStart="6dp"
+            android:background="@drawable/bg_banner_danger"
+            android:clickable="true"
+            android:focusable="true"
+            android:gravity="center"
+            android:paddingStart="9dp"
+            android:paddingEnd="9dp"
             android:text="@string/action_group_uninstall"
             android:textColor="#DC2626"
-            android:textSize="12sp" />
+            android:textSize="11sp"
+            android:textStyle="bold" />
     </LinearLayout>
 
     <TextView
@@ -79,8 +86,8 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginTop="8dp"
-        android:background="#FEF2F2"
-        android:padding="8dp"
+        android:background="@drawable/bg_banner_danger"
+        android:padding="9dp"
         android:textColor="#B91C1C"
         android:textSize="12sp"
         android:visibility="gone" />
@@ -90,7 +97,7 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginTop="8dp"
-        android:background="#FEF3C7"
+        android:background="@drawable/bg_banner_amber"
         android:gravity="center_vertical"
         android:orientation="horizontal"
         android:paddingStart="10dp"
@@ -107,21 +114,28 @@
             android:textColor="#92400E"
             android:textSize="12sp" />
 
-        <Button
+        <TextView
             android:id="@+id/btnGroupOverlayUpgrade"
             android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
+            android:layout_height="30dp"
             android:layout_marginStart="8dp"
-            android:minHeight="34dp"
+            android:background="@drawable/bg_btn_solid_primary"
+            android:clickable="true"
+            android:focusable="true"
+            android:gravity="center"
+            android:paddingStart="10dp"
+            android:paddingEnd="10dp"
             android:text="@string/action_group_upgrade"
-            android:textSize="11sp" />
+            android:textColor="#FFFFFF"
+            android:textSize="11sp"
+            android:textStyle="bold" />
     </LinearLayout>
 
     <View
         android:layout_width="match_parent"
         android:layout_height="1dp"
-        android:layout_marginTop="8dp"
-        android:background="#F3F4F6" />
+        android:layout_marginTop="10dp"
+        android:background="#F1F5F9" />
 
     <LinearLayout
         android:id="@+id/layoutGroupClonesContainer"

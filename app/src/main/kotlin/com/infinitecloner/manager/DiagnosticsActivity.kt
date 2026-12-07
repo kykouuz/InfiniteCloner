@@ -33,8 +33,8 @@ class DiagnosticsActivity : AppCompatActivity() {
     private lateinit var shizukuInstaller: ShizukuApkInstaller
     private lateinit var orchestrator: CloneOrchestrator
 
-    private lateinit var btnCopyDiagnostics: Button
-    private lateinit var btnDiagRefresh: Button
+    private lateinit var btnCopyDiagnostics: TextView
+    private lateinit var btnDiagRefresh: TextView
     private lateinit var tvDiagStatus: TextView
     private lateinit var tvDiagEnvSummary: TextView
     private lateinit var layoutCrashCardsContainer: LinearLayout
@@ -46,6 +46,11 @@ class DiagnosticsActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_diagnostics)
+        SystemBarInsetsHelper.applyLightEdgeToEdge(
+            activity = this,
+            topInsetTarget = findViewById(R.id.layoutDiagHeader),
+            bottomInsetTargets = listOf(findViewById(R.id.layoutDiagContent)),
+        )
 
         shizukuInstaller = ShizukuApkInstaller(this)
         orchestrator = ManagerOrchestratorFactory.create(
@@ -60,7 +65,7 @@ class DiagnosticsActivity : AppCompatActivity() {
         layoutCrashCardsContainer = findViewById(R.id.layoutCrashCardsContainer)
         tvDiagRawPreview = findViewById(R.id.tvDiagRawPreview)
 
-        findViewById<Button>(R.id.btnDiagBack).setOnClickListener { finish() }
+        findViewById<TextView>(R.id.btnDiagBack).setOnClickListener { finish() }
         btnDiagRefresh.setOnClickListener { refreshDiagnostics() }
         btnCopyDiagnostics.setOnClickListener { copyFullDiagnosticsReport() }
 
@@ -140,7 +145,7 @@ class DiagnosticsActivity : AppCompatActivity() {
                     legacyHint
                 textSize = 12f
                 setTextColor(0xFF4B5563.toInt())
-                setBackgroundColor(0xFFF9FAFB.toInt())
+                setBackgroundResource(R.drawable.bg_subtle_panel)
                 val pad = dp(10)
                 setPadding(pad, pad, pad, pad)
                 setLineSpacing(dp(2).toFloat(), 1.0f)
@@ -154,7 +159,7 @@ class DiagnosticsActivity : AppCompatActivity() {
                 text = "提示：有 $legacyCount 个旧版分身实例需执行无损覆盖升级后方可自动读取崩溃摘要。"
                 textSize = 11f
                 setTextColor(0xFF92400E.toInt())
-                setBackgroundColor(0xFFFEF3C7.toInt())
+                setBackgroundResource(R.drawable.bg_banner_amber)
                 val pad = dp(8)
                 setPadding(pad, pad, pad, pad)
             }
@@ -171,7 +176,7 @@ class DiagnosticsActivity : AppCompatActivity() {
         for (item in crashed) {
             val card = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
-                setBackgroundColor(0xFFFEF2F2.toInt())
+                setBackgroundResource(R.drawable.bg_banner_danger)
                 val pad = dp(10)
                 setPadding(pad, pad, pad, pad)
             }

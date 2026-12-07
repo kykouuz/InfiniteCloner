@@ -9,7 +9,6 @@ import android.os.Bundle
 import android.provider.DocumentsContract
 import android.view.LayoutInflater
 import android.view.View
-import android.widget.Button
 import android.widget.EditText
 import android.widget.TextView
 import android.widget.Toast
@@ -39,9 +38,9 @@ class SettingsActivity : AppCompatActivity() {
     private lateinit var tvKeyFingerprintFull: TextView
     private lateinit var tvKeyMeta: TextView
     private lateinit var tvKeyCompatibility: TextView
-    private lateinit var btnCopyFingerprint: Button
-    private lateinit var btnExportKeyBackup: Button
-    private lateinit var btnImportKeyBackup: Button
+    private lateinit var btnCopyFingerprint: TextView
+    private lateinit var btnExportKeyBackup: TextView
+    private lateinit var btnImportKeyBackup: TextView
 
     private var currentSummary: SigningKeyCompatibilitySummary? = null
     private var pendingExportStagingPath: String? = null
@@ -76,6 +75,11 @@ class SettingsActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_settings)
+        SystemBarInsetsHelper.applyLightEdgeToEdge(
+            activity = this,
+            topInsetTarget = findViewById(R.id.layoutSettingsHeader),
+            bottomInsetTargets = listOf(findViewById(R.id.layoutSettingsContent)),
+        )
 
         pendingExportStagingPath = savedInstanceState?.getString(KEY_PENDING_EXPORT_STAGING_PATH)
         orchestrator = ManagerOrchestratorFactory.create(this)
@@ -89,7 +93,7 @@ class SettingsActivity : AppCompatActivity() {
         btnExportKeyBackup = findViewById(R.id.btnExportKeyBackup)
         btnImportKeyBackup = findViewById(R.id.btnImportKeyBackup)
 
-        findViewById<Button>(R.id.btnSettingsBack).setOnClickListener { finish() }
+        findViewById<TextView>(R.id.btnSettingsBack).setOnClickListener { finish() }
         btnCopyFingerprint.setOnClickListener { copyCurrentFingerprint() }
         btnExportKeyBackup.setOnClickListener {
             if (!isBusy) showExportPassphraseDialog()
@@ -97,7 +101,7 @@ class SettingsActivity : AppCompatActivity() {
         btnImportKeyBackup.setOnClickListener {
             if (!isBusy) importDocumentLauncher.launch(arrayOf("*/*"))
         }
-        findViewById<Button>(R.id.btnSettingsOpenDiagnostics).setOnClickListener {
+        findViewById<TextView>(R.id.btnSettingsOpenDiagnostics).setOnClickListener {
             startActivity(Intent(this, DiagnosticsActivity::class.java))
         }
 
@@ -145,20 +149,20 @@ class SettingsActivity : AppCompatActivity() {
 
         when {
             summary.totalInstalledClones == 0 -> {
-                tvKeyCompatibility.setBackgroundColor(0xFFEFF6FF.toInt())
+                tvKeyCompatibility.setBackgroundResource(R.drawable.bg_banner_info)
                 tvKeyCompatibility.setTextColor(0xFF1E3A8A.toInt())
                 tvKeyCompatibility.text = "当前尚未安装分身实例；新建分身将使用本机独享签名密钥签发，建议提前导出备份。"
             }
 
             summary.mismatchedSignatureClonePackages.isEmpty() -> {
-                tvKeyCompatibility.setBackgroundColor(0xFFECFDF5.toInt())
+                tvKeyCompatibility.setBackgroundResource(R.drawable.bg_banner_success)
                 tvKeyCompatibility.setTextColor(0xFF065F46.toInt())
                 tvKeyCompatibility.text =
                     "签名一致：手机内全部 ${summary.totalInstalledClones} 个已装分身实例均与当前本机密钥匹配，支持免卸载无损覆盖升级与修改备注。"
             }
 
             else -> {
-                tvKeyCompatibility.setBackgroundColor(0xFFFEF3C7.toInt())
+                tvKeyCompatibility.setBackgroundResource(R.drawable.bg_banner_amber)
                 tvKeyCompatibility.setTextColor(0xFF92400E.toInt())
                 tvKeyCompatibility.text =
                     "检测到 ${summary.mismatchedSignatureClonePackages.size}/${summary.totalInstalledClones} 个已装分身实例使用其他签名（可能重装过分身管理器）。请导入此前备份的签名密钥文件以恢复免卸载无损覆盖升级能力。"
