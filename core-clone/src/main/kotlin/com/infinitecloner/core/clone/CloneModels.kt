@@ -111,7 +111,9 @@ data class BatchCloneResult(
     val cancelled: Boolean = false,
 ) {
     val succeededCount: Int get() = items.count { it.installSucceeded }
-    val failedCount: Int get() = (requestedCount - succeededCount).coerceAtLeast(0)
+    val failedCount: Int get() = items.size - succeededCount
+    val abortedCount: Int get() = (requestedCount - items.size).coerceAtLeast(0)
+    val uncompletedCount: Int get() = (requestedCount - succeededCount).coerceAtLeast(0)
 }
 
 enum class CloneVersionSyncStatus {
@@ -213,7 +215,9 @@ data class BatchUpgradeResult(
     val cancelled: Boolean = false,
 ) {
     val succeededCount: Int get() = items.count { it.succeeded }
-    val failedCount: Int get() = (totalCount - succeededCount).coerceAtLeast(0)
+    val failedCount: Int get() = items.size - succeededCount
+    val abortedCount: Int get() = (totalCount - items.size).coerceAtLeast(0)
+    val uncompletedCount: Int get() = (totalCount - succeededCount).coerceAtLeast(0)
 }
 
 data class UninstallItemResult(
@@ -235,7 +239,9 @@ data class BatchUninstallResult(
     val cancelled: Boolean = false,
 ) {
     val succeededCount: Int get() = items.count { it.succeeded }
-    val failedCount: Int get() = (totalCount - succeededCount).coerceAtLeast(0)
+    val failedCount: Int get() = items.size - succeededCount
+    val abortedCount: Int get() = (totalCount - items.size).coerceAtLeast(0)
+    val uncompletedCount: Int get() = (totalCount - succeededCount).coerceAtLeast(0)
 }
 
 data class SigningKeySummary(

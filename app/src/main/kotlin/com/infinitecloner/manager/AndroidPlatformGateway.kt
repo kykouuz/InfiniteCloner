@@ -266,19 +266,11 @@ class AndroidPlatformGateway(
         val deleteIntent = Intent(Intent.ACTION_DELETE, Uri.parse("package:$packageName")).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        return runMonitoredPackageOperation(
+        return dispatchMonitoredActivityIntent(
             type = PackageOperationType.UNINSTALL,
             targetPackageName = packageName,
-        ) { session ->
-            val started = runCatching {
-                context.startActivity(deleteIntent)
-                true
-            }.getOrDefault(false)
-            if (started) {
-                session.notifyConfirmUiLaunched()
-            }
-            started
-        }
+            intent = deleteIntent,
+        )
     }
 
     private fun installViaPackageInstallerSession(apkFile: File, clonePackageName: String): InstallOutcome {
@@ -472,18 +464,29 @@ class AndroidPlatformGateway(
             setDataAndType(apkUri, "application/vnd.android.package-archive")
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        return runMonitoredPackageOperation(
+        return dispatchMonitoredActivityIntent(
             type = PackageOperationType.INSTALL,
             targetPackageName = clonePackageName,
+            intent = installIntent,
+        )
+    }
+
+    private fun dispatchMonitoredActivityIntent(
+        type: PackageOperationType,
+        targetPackageName: String,
+        intent: Intent,
+    ): InstallOutcome {
+        val token = UUID.randomUUID().toString()
+        return runMonitoredPackageOperation(
+            type = type,
+            targetPackageName = targetPackageName,
+            callbackToken = token,
         ) { session ->
-            val started = runCatching {
-                context.startActivity(installIntent)
-                true
-            }.getOrDefault(false)
-            if (started) {
-                session.notifyConfirmUiLaunched()
-            }
-            started
+            SystemInstallResultReceiver.launchOrDeferConfirmUi(
+                token = token,
+                confirmIntent = intent,
+                sessionControl = session,
+            )
         }
     }
 

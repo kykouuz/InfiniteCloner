@@ -34,9 +34,11 @@ import com.infinitecloner.core.clone.InstalledCloneInfo
 import com.infinitecloner.core.clone.ShizukuStatus
 import com.infinitecloner.core.clone.SourceAppCatalogItem
 import com.infinitecloner.manager.shizuku.ShizukuApkInstaller
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 import rikka.shizuku.Shizuku
 
@@ -205,6 +207,7 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
         super.onResume()
         SystemInstallResultReceiver.setForegroundActivity(this)
         AppForegroundTracker.onActivityResumed(this)
+        SystemInstallResultReceiver.dispatchDeferredConfirmIfAny(this)
         updateShizukuStatusUi()
         if (hasCompletedInitialLoad && busyOperationLabel == null) {
             loadAllState(silentStatus = true)
@@ -522,7 +525,7 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
                         "「${res.displayName}」换机重置完成（$clearText · 新档案 $digest）"
                     }
                     res.cancelled ->
-                        "已取消对「${clone.displayName}」的换机重置（本地数据与设备档案保持不变）"
+                        "已取消对「${clone.displayName}」的换机重置（本地数据与虚拟设备档案保持不变）"
                     else ->
                         "换机重置未完成：${res.errorMessage ?: "请检查安装权限"}"
                 }
@@ -553,14 +556,14 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
             formatSuccess = { batch ->
                 val modeDesc = formatBatchMode(batch.installModeUsed, batch.fellBackToSystemInstaller)
                 when {
-                    batch.failedCount == 0 ->
+                    batch.uncompletedCount == 0 ->
                         "已完成「${group.sourceDisplayName}」全部 ${batch.succeededCount} 个分身无损覆盖升级（$modeDesc，登录态与虚拟设备档案完好保留）"
                     batch.cancelled ->
-                        "已取消「${group.sourceDisplayName}」无损覆盖升级：成功 ${batch.succeededCount} 个，未完成 ${batch.failedCount} 个（$modeDesc）"
+                        "已取消「${group.sourceDisplayName}」无损覆盖升级：成功 ${batch.succeededCount} 个，未完成 ${batch.uncompletedCount} 个（$modeDesc）"
                     else -> {
                         val firstError = batch.items.firstOrNull { !it.succeeded }?.errorMessage.orEmpty()
                         val detail = if (firstError.isNotBlank()) "：$firstError" else ""
-                        "「${group.sourceDisplayName}」覆盖升级完成：成功 ${batch.succeededCount} 个，未完成 ${batch.failedCount} 个（$modeDesc）$detail"
+                        "「${group.sourceDisplayName}」覆盖升级完成：成功 ${batch.succeededCount} 个，未完成 ${batch.uncompletedCount} 个（$modeDesc）$detail"
                     }
                 }
             },
@@ -617,12 +620,12 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
             formatSuccess = { batch ->
                 val modeDesc = formatBatchMode(batch.executionModeUsed, batch.fellBackToSystemUninstaller)
                 when {
-                    batch.failedCount == 0 ->
+                    batch.uncompletedCount == 0 ->
                         "已批量卸载「${group.sourceDisplayName}」全部 ${batch.succeededCount} 个分身（$modeDesc）"
                     batch.cancelled ->
-                        "已取消「${group.sourceDisplayName}」整组卸载：已卸载 ${batch.succeededCount} 个，剩余未卸载 ${batch.failedCount} 个（$modeDesc）"
+                        "已取消「${group.sourceDisplayName}」整组卸载：已卸载 ${batch.succeededCount} 个，剩余未卸载 ${batch.uncompletedCount} 个（$modeDesc）"
                     else ->
-                        "「${group.sourceDisplayName}」整组卸载完成：成功 ${batch.succeededCount} 个，未完成 ${batch.failedCount} 个（$modeDesc）"
+                        "「${group.sourceDisplayName}」整组卸载完成：成功 ${batch.succeededCount} 个，未完成 ${batch.uncompletedCount} 个（$modeDesc）"
                 }
             },
         )
@@ -692,14 +695,14 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
             formatSuccess = { batch ->
                 val modeDesc = formatBatchMode(batch.installModeUsed, batch.fellBackToSystemInstaller)
                 when {
-                    batch.failedCount == 0 ->
+                    batch.uncompletedCount == 0 ->
                         "已完成 ${batch.succeededCount}/${batch.requestedCount} 个「${item.displayName}」分身创建（$modeDesc，槽位 ${batch.allocatedSlots.joinToString("、") { "#$it" }}）"
                     batch.cancelled ->
-                        "已取消「${item.displayName}」批量创建：成功 ${batch.succeededCount} 个，未完成 ${batch.failedCount} 个（$modeDesc）"
+                        "已取消「${item.displayName}」批量创建：成功 ${batch.succeededCount} 个，未完成 ${batch.uncompletedCount} 个（$modeDesc）"
                     else -> {
                         val firstError = batch.items.firstOrNull { !it.installSucceeded }?.errorMessage
                         val detail = if (!firstError.isNullOrBlank()) "：$firstError" else ""
-                        "「${item.displayName}」批量完成：成功 ${batch.succeededCount} 个，未完成 ${batch.failedCount} 个（$modeDesc）$detail"
+                        "「${item.displayName}」批量完成：成功 ${batch.succeededCount} 个，未完成 ${batch.uncompletedCount} 个（$modeDesc）$detail"
                     }
                 }
             },
@@ -736,26 +739,21 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
 
         lifecycleScope.launch {
             try {
-                val outcome = withContext(Dispatchers.IO) { runCatching(block) }
+                val result = withContext(Dispatchers.IO) {
+                    runInterruptible { block() }
+                }
                 if (isFinishing || isDestroyed) return@launch
                 onFinished()
-
-                outcome.onSuccess { result ->
-                    onBeforeReload(result)
-                    val summary = formatSuccess(result)
-                    recentOperationBanner = summary
-                    clearBusyState()
-                    tvStatusBar.text = summary
-                    Toast.makeText(this@MainActivity, summary, Toast.LENGTH_LONG).show()
-                    loadAllState(silentStatus = true, statusBannerOverride = summary)
-                }.onFailure { err ->
-                    val msg = formatFailure(err)
-                    recentOperationBanner = msg
-                    clearBusyState()
-                    tvStatusBar.text = msg
-                    Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
-                    loadAllState(silentStatus = true, statusBannerOverride = msg)
-                }
+                completeLifecycleTask(
+                    summary = formatSuccess(result),
+                    beforeReload = { onBeforeReload(result) },
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Throwable) {
+                if (isFinishing || isDestroyed) return@launch
+                onFinished()
+                completeLifecycleTask(summary = formatFailure(err))
             } finally {
                 if (!isFinishing && !isDestroyed && busyOperationLabel != null) {
                     onFinished()
@@ -763,6 +761,18 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
                 }
             }
         }
+    }
+
+    private fun completeLifecycleTask(
+        summary: String,
+        beforeReload: () -> Unit = {},
+    ) {
+        beforeReload()
+        recentOperationBanner = summary
+        clearBusyState()
+        tvStatusBar.text = summary
+        Toast.makeText(this, summary, Toast.LENGTH_LONG).show()
+        loadAllState(silentStatus = true, statusBannerOverride = summary)
     }
 
     private fun setBusyState(

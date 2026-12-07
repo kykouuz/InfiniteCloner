@@ -456,6 +456,7 @@ class CloneOrchestrator(
         var cancelledByUser = false
 
         for ((index, entry) in targetClones.withIndex()) {
+            if (Thread.currentThread().isInterrupted) break
             val (installedClone, seed) = entry
             val oneBasedIndex = index + 1
             val preservedRemark = seed.customRemark?.trim()?.takeIf { it.isNotEmpty() }
@@ -649,6 +650,7 @@ class CloneOrchestrator(
         val results = ArrayList<UninstallItemResult>(targetClones.size)
         var cancelledByUser = false
         for ((index, entry) in targetClones.withIndex()) {
+            if (Thread.currentThread().isInterrupted) break
             val (installedClone, seed) = entry
             val oneBasedIndex = index + 1
             val displayName = installedClone.displayName.takeIf { it.isNotBlank() && it != installedClone.packageName }
@@ -818,6 +820,7 @@ class CloneOrchestrator(
         var cancelledByUser = false
 
         for ((index, slotNumber) in allocatedSlots.withIndex()) {
+            if (Thread.currentThread().isInterrupted) break
             val oneBasedIndex = index + 1
             val cloneDisplayName = formatCloneDisplayName(
                 sourceDisplayName = sourceApp.displayName,
@@ -1106,16 +1109,9 @@ class CloneOrchestrator(
                         message = MISSING_INSTALL_PERMISSION_ERROR,
                     )
                 } else {
-                    val outcome = platformGateway.requestInstallApkOutcome(apkFile, clonePackageName)
-                    InstallOutcome(
-                        succeeded = outcome.succeeded,
-                        mode = InstallMode.SYSTEM_INSTALLER,
-                        message = if (outcome.succeeded) {
-                            null
-                        } else {
-                            outcome.message ?: "系统安装器未完成安装或缺少未知应用安装权限"
-                        },
-                        cancelled = outcome.cancelled,
+                    normalizeSystemOutcome(
+                        outcome = platformGateway.requestInstallApkOutcome(apkFile, clonePackageName),
+                        fallbackMessage = "系统安装器未完成安装或缺少未知应用安装权限",
                     )
                 }
             },
@@ -1126,20 +1122,23 @@ class CloneOrchestrator(
         return dispatchPrivilegedOrFallback(
             silentAction = { it.uninstallSilently(clonePackageName) },
             fallbackAction = {
-                val outcome = platformGateway.requestUninstallPackageOutcome(clonePackageName)
-                InstallOutcome(
-                    succeeded = outcome.succeeded,
-                    mode = InstallMode.SYSTEM_INSTALLER,
-                    message = if (outcome.succeeded) {
-                        null
-                    } else {
-                        outcome.message ?: "系统卸载器未完成卸载或用户取消操作"
-                    },
-                    cancelled = outcome.cancelled,
+                normalizeSystemOutcome(
+                    outcome = platformGateway.requestUninstallPackageOutcome(clonePackageName),
+                    fallbackMessage = "系统卸载器未完成卸载或用户取消操作",
                 )
             },
         )
     }
+
+    private fun normalizeSystemOutcome(
+        outcome: InstallOutcome,
+        fallbackMessage: String,
+    ): InstallOutcome = InstallOutcome(
+        succeeded = outcome.succeeded,
+        mode = InstallMode.SYSTEM_INSTALLER,
+        message = if (outcome.succeeded) null else (outcome.message ?: fallbackMessage),
+        cancelled = outcome.cancelled,
+    )
 
     private fun shouldAbortBatchOnCancel(outcome: InstallOutcome): Boolean =
         outcome.mode == InstallMode.SYSTEM_INSTALLER && outcome.cancelled

@@ -12,13 +12,14 @@ import java.lang.ref.WeakReference
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Receives Android PackageInstaller session callbacks for orderly non-Shizuku fallback installs
- * and uninstalls. Prefers launching the confirmation UI via the registered resumed host Activity to
- * satisfy Android 14/15 Background Activity Launch (BAL) rules across multi-APK fallback batches,
- * while forwarding confirmation and terminal status events to the active PackageOperationMonitor.
+ * and uninstalls. Always launches confirmation UI from the resumed host Activity (deferring until
+ * onResume if the app is off-screen) so Android 14/15 Background Activity Launch (BAL) never
+ * silently drops queued prompts.
  */
 class SystemInstallResultReceiver : BroadcastReceiver() {
 
@@ -36,9 +37,8 @@ class SystemInstallResultReceiver : BroadcastReceiver() {
                     @Suppress("DEPRECATION")
                     intent.getParcelableExtra(Intent.EXTRA_INTENT)
                 }
-                if (confirmIntent != null && launchConfirmUi(context, confirmIntent)) {
-                    pending[token]?.notifyConfirmUiLaunched()
-                } else {
+                val sessionControl = pending[token] ?: return
+                if (confirmIntent == null || !launchOrDeferConfirmUi(token, confirmIntent, sessionControl)) {
                     complete(token, SystemCallbackResult.FAILED, "无法拉起系统确认界面")
                 }
             }
@@ -60,45 +60,6 @@ class SystemInstallResultReceiver : BroadcastReceiver() {
         }
     }
 
-    private fun launchConfirmUi(context: Context, confirmIntent: Intent): Boolean {
-        val hostActivity = foregroundActivityRef.get()?.get()
-        if (hostActivity != null &&
-            !hostActivity.isFinishing &&
-            !hostActivity.isDestroyed &&
-            AppForegroundTracker.isHostResumed()
-        ) {
-            if (startFromHostActivity(hostActivity, confirmIntent)) {
-                return true
-            }
-        }
-
-        val fallbackIntent = Intent(confirmIntent).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        return runCatching {
-            context.startActivity(fallbackIntent)
-            true
-        }.getOrDefault(false)
-    }
-
-    private fun startFromHostActivity(hostActivity: Activity, confirmIntent: Intent): Boolean {
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            return runCatching {
-                hostActivity.startActivity(confirmIntent)
-                true
-            }.getOrDefault(false)
-        }
-        val latch = CountDownLatch(1)
-        var launched = false
-        Handler(Looper.getMainLooper()).post {
-            launched = runCatching {
-                hostActivity.startActivity(confirmIntent)
-                true
-            }.getOrDefault(false)
-            latch.countDown()
-        }
-        latch.await(500L, TimeUnit.MILLISECONDS)
-        return launched
-    }
-
     private fun isCancellationMessage(statusMessage: String?): Boolean {
         val normalized = statusMessage?.trim()?.lowercase() ?: return false
         return normalized.contains("abort") ||
@@ -106,33 +67,24 @@ class SystemInstallResultReceiver : BroadcastReceiver() {
             normalized.contains("取消")
     }
 
-    internal enum class SystemCallbackResult {
+    private enum class SystemCallbackResult {
         SUCCEEDED,
         CANCELLED,
         FAILED,
     }
 
-    internal class PendingOperation(
-        private val sessionControl: MonitorSessionControl,
-    ) {
-        fun notifyConfirmUiLaunched() {
-            sessionControl.notifyConfirmUiLaunched()
-        }
-
-        fun finish(result: SystemCallbackResult, message: String?) {
-            when (result) {
-                SystemCallbackResult.SUCCEEDED -> sessionControl.notifyCallbackSucceeded()
-                SystemCallbackResult.CANCELLED -> sessionControl.notifyCallbackCancelled(message)
-                SystemCallbackResult.FAILED -> sessionControl.notifyCallbackFailed(message)
-            }
-        }
-    }
+    private data class DeferredConfirm(
+        val token: String,
+        val confirmIntent: Intent,
+        val sessionControl: MonitorSessionControl,
+    )
 
     companion object {
         const val ACTION_INSTALL_RESULT = "com.infinitecloner.manager.action.SYSTEM_INSTALL_RESULT"
         const val EXTRA_SESSION_TOKEN = "extra_session_token"
 
-        private val pending = ConcurrentHashMap<String, PendingOperation>()
+        private val pending = ConcurrentHashMap<String, MonitorSessionControl>()
+        private val deferredConfirms = ConcurrentHashMap<String, DeferredConfirm>()
         private val foregroundActivityRef = AtomicReference<WeakReference<Activity>?>(null)
 
         fun setForegroundActivity(activity: Activity?) {
@@ -147,16 +99,90 @@ class SystemInstallResultReceiver : BroadcastReceiver() {
         }
 
         internal fun registerPending(token: String, sessionControl: MonitorSessionControl) {
-            pending[token] = PendingOperation(sessionControl)
+            pending[token] = sessionControl
         }
 
         fun unregisterPending(token: String) {
             pending.remove(token)
+            deferredConfirms.remove(token)
+        }
+
+        internal fun launchOrDeferConfirmUi(
+            token: String,
+            confirmIntent: Intent,
+            sessionControl: MonitorSessionControl,
+        ): Boolean {
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                return launchOrDeferOnMainThread(token, confirmIntent, sessionControl)
+            }
+            val latch = CountDownLatch(1)
+            val result = AtomicBoolean(false)
+            val posted = Handler(Looper.getMainLooper()).post {
+                result.set(launchOrDeferOnMainThread(token, confirmIntent, sessionControl))
+                latch.countDown()
+            }
+            if (!posted) return false
+            latch.await(2_000L, TimeUnit.MILLISECONDS)
+            return result.get()
+        }
+
+        fun dispatchDeferredConfirmIfAny(activity: Activity) {
+            if (activity.isFinishing || activity.isDestroyed || !AppForegroundTracker.isHostResumed()) return
+            for (token in deferredConfirms.keys.toList()) {
+                val entry = deferredConfirms.remove(token) ?: continue
+                if (!pending.containsKey(token)) continue
+                val preLaunchFg = AppForegroundTracker.snapshot()
+                val launched = runCatching {
+                    activity.startActivity(entry.confirmIntent)
+                    true
+                }.getOrDefault(false)
+                if (launched) {
+                    entry.sessionControl.notifyConfirmUiLaunched(preLaunchFg)
+                    return
+                }
+                complete(token, SystemCallbackResult.FAILED, "无法拉起系统确认界面")
+            }
+        }
+
+        private fun launchOrDeferOnMainThread(
+            token: String,
+            confirmIntent: Intent,
+            sessionControl: MonitorSessionControl,
+        ): Boolean {
+            val hostActivity = foregroundActivityRef.get()?.get()
+            if (hostActivity != null &&
+                !hostActivity.isFinishing &&
+                !hostActivity.isDestroyed &&
+                AppForegroundTracker.isHostResumed()
+            ) {
+                val preLaunchFg = AppForegroundTracker.snapshot()
+                val started = runCatching {
+                    hostActivity.startActivity(confirmIntent)
+                    true
+                }.getOrDefault(false)
+                if (started) {
+                    sessionControl.notifyConfirmUiLaunched(preLaunchFg)
+                }
+                return started
+            }
+
+            if (!pending.containsKey(token)) return false
+            deferredConfirms[token] = DeferredConfirm(
+                token = token,
+                confirmIntent = confirmIntent,
+                sessionControl = sessionControl,
+            )
+            return true
         }
 
         private fun complete(token: String, result: SystemCallbackResult, message: String?) {
-            val handle = pending.remove(token) ?: return
-            handle.finish(result, message)
+            deferredConfirms.remove(token)
+            val sessionControl = pending.remove(token) ?: return
+            when (result) {
+                SystemCallbackResult.SUCCEEDED -> sessionControl.notifyCallbackSucceeded()
+                SystemCallbackResult.CANCELLED -> sessionControl.notifyCallbackCancelled(message)
+                SystemCallbackResult.FAILED -> sessionControl.notifyCallbackFailed(message)
+            }
         }
     }
 }

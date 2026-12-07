@@ -386,6 +386,7 @@ class PackageOperationMonitorTest {
         failDriver.scheduleAt(900L) {
             failDriver.session?.notifyCallbackFailed("INSTALL_FAILED_UPDATE_INCOMPATIBLE")
         }
+        failDriver.scheduleForegroundReturn(atMs = 1500L)
 
         val failOutcome = failMonitor.awaitOperation(
             type = PackageOperationType.INSTALL,
@@ -399,7 +400,159 @@ class PackageOperationMonitorTest {
             },
         )
         assertEquals(PackageMonitorStatus.FAILED, failOutcome.status)
+        assertEquals(1500L, failDriver.waiter.nowMs())
         assertTrue(failOutcome.message!!.contains("INSTALL_FAILED_UPDATE_INCOMPATIBLE"))
+    }
+
+    @Test
+    fun returningToForegroundBeforeConfirmUiLaunchesDoesNotPrematurelyTriggerCancelGrace() {
+        val driver = FakeMonitorDriver(
+            initialPkg = PackageSnapshot(isInstalled = false),
+        )
+        // Operation starts while off-screen (e.g., item #2 right after item #1 offscreen wrap-up)
+        driver.foreground = ForegroundStateSnapshot(
+            isResumed = false,
+            hasWindowFocus = false,
+            pauseCount = 1L,
+            focusLossCount = 1L,
+        )
+        val monitor = PackageOperationMonitor(signalWaiter = driver.waiter)
+
+        // User returns to manager at 500ms while ColorOS APK scan is still running for 5s before confirm dialog pops
+        driver.scheduleForegroundReturn(atMs = 500L)
+        driver.scheduleAt(5000L) {
+            val preLaunchFg = driver.foreground
+            driver.session?.notifyConfirmUiLaunched(preLaunchFg)
+            driver.foreground = driver.foreground.copy(
+                isResumed = false,
+                hasWindowFocus = false,
+                pauseCount = driver.foreground.pauseCount + 1L,
+                focusLossCount = driver.foreground.focusLossCount + 1L,
+            )
+        }
+        driver.scheduleAt(6500L) {
+            driver.pkg = PackageSnapshot(isInstalled = true, lastUpdateTimeMs = 6500L, versionCode = 1L)
+        }
+        driver.scheduleForegroundReturn(atMs = 7000L)
+
+        val outcome = monitor.awaitOperation(
+            type = PackageOperationType.INSTALL,
+            baselinePackage = driver.pkg,
+            baselineForeground = driver.foreground,
+            readPackageSnapshot = { driver.pkg },
+            readForegroundState = { driver.foreground },
+            dispatchOperation = { session ->
+                driver.session = session
+                true
+            },
+        )
+
+        assertEquals(PackageMonitorStatus.SUCCEEDED, outcome.status)
+        assertEquals(7000L, driver.waiter.nowMs())
+    }
+
+    @Test
+    fun translucentDialogFocusLossBeforeMonitorWakeUsesPreLaunchSnapshotWithoutStallPenalty() {
+        val driver = FakeMonitorDriver()
+        val monitor = PackageOperationMonitor(signalWaiter = driver.waiter)
+
+        // Confirm UI captures preLaunchFg, starts dialog, and onWindowFocusChanged(false) fires immediately
+        // (without onPause) before the background monitor thread polls.
+        driver.scheduleAt(40L) {
+            val preLaunchFg = driver.foreground
+            driver.foreground = driver.foreground.copy(
+                isResumed = true,
+                hasWindowFocus = false,
+                focusLossCount = driver.foreground.focusLossCount + 1L,
+            )
+            driver.session?.notifyConfirmUiLaunched(preLaunchFg)
+        }
+        driver.scheduleForegroundReturn(atMs = 1000L)
+
+        val outcome = monitor.awaitOperation(
+            type = PackageOperationType.UNINSTALL,
+            baselinePackage = driver.pkg,
+            baselineForeground = driver.foreground,
+            readPackageSnapshot = { driver.pkg },
+            readForegroundState = { driver.foreground },
+            dispatchOperation = { session ->
+                driver.session = session
+                true
+            },
+        )
+
+        assertEquals(PackageMonitorStatus.CANCELLED, outcome.status)
+        // Must expire at exact 1000ms + 2000ms = 3000ms without +2000ms stall penalty
+        assertEquals(3000L, driver.waiter.nowMs())
+    }
+
+    @Test
+    fun callbackFailedOffscreenWaitsUpTo8SecondsForForegroundBeforeReturning() {
+        val driver = FakeMonitorDriver()
+        val monitor = PackageOperationMonitor(signalWaiter = driver.waiter)
+
+        driver.scheduleBackground(atMs = 100L)
+        driver.scheduleAt(1000L) {
+            driver.session?.notifyCallbackFailed("DELETE_FAILED_DEVICE_POLICY_MANAGER")
+        }
+
+        val outcome = monitor.awaitOperation(
+            type = PackageOperationType.UNINSTALL,
+            baselinePackage = driver.pkg,
+            baselineForeground = driver.foreground,
+            readPackageSnapshot = { driver.pkg },
+            readForegroundState = { driver.foreground },
+            dispatchOperation = { session ->
+                driver.session = session
+                true
+            },
+        )
+
+        assertEquals(PackageMonitorStatus.FAILED, outcome.status)
+        assertEquals(9000L, driver.waiter.nowMs())
+    }
+
+    @Test
+    fun threadInterruptionExitsMonitorImmediatelyWithoutWaitingForTimeout() {
+        val waiter = SystemMonitorSignalWaiter { System.nanoTime() / 1_000_000L }
+        val monitor = PackageOperationMonitor(
+            signalWaiter = waiter,
+            totalTimeoutMs = 180_000L,
+            pollIntervalMs = 5_000L,
+        )
+        val startedLatch = CountDownLatch(1)
+        val outcomeRef = AtomicReference<PackageMonitorOutcome?>()
+        val foreground = ForegroundStateSnapshot(
+            isResumed = true,
+            hasWindowFocus = true,
+            pauseCount = 0L,
+            focusLossCount = 0L,
+        )
+
+        val worker = Thread {
+            val outcome = monitor.awaitOperation(
+                type = PackageOperationType.UNINSTALL,
+                baselinePackage = PackageSnapshot(isInstalled = true),
+                baselineForeground = foreground,
+                readPackageSnapshot = { PackageSnapshot(isInstalled = true) },
+                readForegroundState = { foreground },
+                dispatchOperation = {
+                    startedLatch.countDown()
+                    true
+                },
+            )
+            outcomeRef.set(outcome)
+        }
+        val startNs = System.nanoTime()
+        worker.start()
+        assertTrue(startedLatch.await(2, TimeUnit.SECONDS))
+        Thread.sleep(20)
+        worker.interrupt()
+        worker.join(2_000)
+
+        val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+        assertEquals(PackageMonitorStatus.CANCELLED, outcomeRef.get()?.status)
+        assertTrue("Expected immediate exit on interrupt, took ${elapsedMs}ms", elapsedMs < 1_000L)
     }
 
     @Test

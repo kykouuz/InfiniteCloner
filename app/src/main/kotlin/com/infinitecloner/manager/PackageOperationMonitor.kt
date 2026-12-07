@@ -47,10 +47,14 @@ internal class SystemMonitorSignalWaiter(
     override fun nowMs(): Long = monotonicClockMs()
 
     override fun awaitNext(maxWaitMs: Long, isWakeupPending: () -> Boolean) {
-        if (maxWaitMs <= 0L) return
+        if (maxWaitMs <= 0L || Thread.currentThread().isInterrupted) return
         synchronized(lock) {
-            if (!wakeupPending && !isWakeupPending()) {
-                lock.wait(maxWaitMs)
+            if (!wakeupPending && !isWakeupPending() && !Thread.currentThread().isInterrupted) {
+                try {
+                    lock.wait(maxWaitMs)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                }
             }
             wakeupPending = false
         }
@@ -65,7 +69,7 @@ internal class SystemMonitorSignalWaiter(
 }
 
 internal interface MonitorSessionControl {
-    fun notifyConfirmUiLaunched()
+    fun notifyConfirmUiLaunched(preLaunchForeground: ForegroundStateSnapshot? = null)
     fun notifyPackageRemovedBroadcast()
     fun notifyPackageUpdatedBroadcast()
     fun notifyForegroundChanged()
@@ -108,110 +112,116 @@ internal class PackageOperationMonitor(
         val dispatched = dispatchOperation(state)
         if (!dispatched) {
             val snapshot = state.snapshotAndClearWakeup()
-            return when {
-                snapshot.callbackCancelled -> PackageMonitorOutcome(
+            return if (snapshot.callbackCancelled) {
+                PackageMonitorOutcome(
                     status = PackageMonitorStatus.CANCELLED,
                     message = snapshot.callbackMessage ?: defaultCancelMessage(type),
                 )
-                else -> PackageMonitorOutcome(
+            } else {
+                PackageMonitorOutcome(
                     status = PackageMonitorStatus.FAILED,
                     message = snapshot.callbackMessage ?: defaultDispatchFailureMessage(type),
                 )
             }
         }
 
-        val baselinePauseCount = baselineForeground.pauseCount
-        var baselineFocusLossCount: Long? = null
-        var sawBackground = !baselineForeground.isResumed
-        var completedDetectedAtMs: Long? = null
-        var foregroundReturnedAtMs: Long? = null
+        val tracker = MonitorProgressState(fallbackBaselineForeground = baselineForeground)
 
-        while (true) {
+        while (!Thread.currentThread().isInterrupted) {
             val now = signalWaiter.nowMs()
             val pkgSnapshot = readPackageSnapshot()
             val fgSnapshot = readForegroundState()
             val events = state.snapshotAndClearWakeup()
 
-            if (events.confirmUiLaunched && baselineFocusLossCount == null) {
-                baselineFocusLossCount = fgSnapshot.focusLossCount
-            }
-
-            val isForeground = fgSnapshot.isResumed && (!events.confirmUiLaunched || fgSnapshot.hasWindowFocus)
-            if (didEnterBackground(fgSnapshot, baselinePauseCount, baselineFocusLossCount)) {
-                sawBackground = true
-            }
-
-            val targetCompleted = isTargetCompleted(type, baselinePackage, pkgSnapshot, events)
-            if (targetCompleted) {
-                if (completedDetectedAtMs == null) {
-                    completedDetectedAtMs = now
-                }
-                if (isForeground || now - completedDetectedAtMs >= offscreenCompletionWrapUpMs) {
-                    return PackageMonitorOutcome(status = PackageMonitorStatus.SUCCEEDED)
-                }
-            } else if (events.callbackCancelled) {
-                return PackageMonitorOutcome(
-                    status = PackageMonitorStatus.CANCELLED,
-                    message = events.callbackMessage ?: defaultCancelMessage(type),
-                )
-            } else if (events.callbackFailed) {
-                return PackageMonitorOutcome(
-                    status = PackageMonitorStatus.FAILED,
-                    message = events.callbackMessage ?: defaultFailureMessage(type),
-                )
-            } else {
-                val graceEligible = isGraceCountdownEligible(
-                    sawBackground = sawBackground,
-                    isForeground = isForeground,
-                    confirmUiLaunched = events.confirmUiLaunched,
-                    confirmUiLaunchedAtMs = events.confirmUiLaunchedAtMs,
-                    nowMs = now,
-                )
-                if (!isForeground) {
-                    foregroundReturnedAtMs = null
-                } else if (graceEligible) {
-                    if (foregroundReturnedAtMs == null) {
-                        foregroundReturnedAtMs = now
-                    }
-                    if (now - foregroundReturnedAtMs >= foregroundGraceMs) {
-                        return PackageMonitorOutcome(
-                            status = PackageMonitorStatus.CANCELLED,
-                            message = defaultCancelMessage(type),
-                        )
-                    }
-                }
-            }
-
-            if (now >= deadlineMs) {
-                return PackageMonitorOutcome(
-                    status = PackageMonitorStatus.TIMED_OUT,
-                    message = "等待系统确认超时（${totalTimeoutMs / 1000} 秒）",
-                )
+            val outcome = evaluateTick(
+                type = type,
+                baselinePackage = baselinePackage,
+                pkgSnapshot = pkgSnapshot,
+                fgSnapshot = fgSnapshot,
+                events = events,
+                tracker = tracker,
+                nowMs = now,
+                deadlineMs = deadlineMs,
+                foregroundGraceMs = foregroundGraceMs,
+            )
+            if (outcome != null) {
+                return outcome
             }
 
             val nextWaitMs = computeNextWaitMs(
                 nowMs = now,
                 deadlineMs = deadlineMs,
-                completedDetectedAtMs = completedDetectedAtMs,
-                foregroundReturnedAtMs = foregroundReturnedAtMs,
                 foregroundGraceMs = foregroundGraceMs,
-                sawBackground = sawBackground,
-                isForeground = isForeground,
-                confirmUiLaunched = events.confirmUiLaunched,
-                confirmUiLaunchedAtMs = events.confirmUiLaunchedAtMs,
+                tracker = tracker,
+                events = events,
             )
             signalWaiter.awaitNext(nextWaitMs) { state.hasWakeupPending() }
         }
+
+        return PackageMonitorOutcome(
+            status = PackageMonitorStatus.CANCELLED,
+            message = "操作已取消或中断",
+        )
     }
 
-    private fun didEnterBackground(
+    private fun evaluateTick(
+        type: PackageOperationType,
+        baselinePackage: PackageSnapshot,
+        pkgSnapshot: PackageSnapshot,
         fgSnapshot: ForegroundStateSnapshot,
-        baselinePauseCount: Long,
-        baselineFocusLossCount: Long?,
-    ): Boolean {
-        if (!fgSnapshot.isResumed) return true
-        if (fgSnapshot.pauseCount > baselinePauseCount) return true
-        return baselineFocusLossCount != null && fgSnapshot.focusLossCount > baselineFocusLossCount
+        events: SessionEventSnapshot,
+        tracker: MonitorProgressState,
+        nowMs: Long,
+        deadlineMs: Long,
+        foregroundGraceMs: Long,
+    ): PackageMonitorOutcome? {
+        tracker.syncConfirmBaseline(events, fgSnapshot)
+        val isForeground = fgSnapshot.isResumed && (!events.confirmUiLaunched || fgSnapshot.hasWindowFocus)
+        tracker.updateVisibility(fgSnapshot, events.confirmUiLaunched, isForeground)
+
+        if (isTargetCompleted(type, baselinePackage, pkgSnapshot, events)) {
+            if (tracker.completedDetectedAtMs == null) {
+                tracker.completedDetectedAtMs = nowMs
+            }
+            if (isForeground || nowMs - tracker.completedDetectedAtMs!! >= offscreenCompletionWrapUpMs) {
+                return PackageMonitorOutcome(status = PackageMonitorStatus.SUCCEEDED)
+            }
+        } else if (events.callbackCancelled) {
+            return PackageMonitorOutcome(
+                status = PackageMonitorStatus.CANCELLED,
+                message = events.callbackMessage ?: defaultCancelMessage(type),
+            )
+        } else if (events.callbackFailed) {
+            if (tracker.terminalFailureDetectedAtMs == null) {
+                tracker.terminalFailureDetectedAtMs = nowMs
+            }
+            if (isForeground || nowMs - tracker.terminalFailureDetectedAtMs!! >= offscreenCompletionWrapUpMs) {
+                return PackageMonitorOutcome(
+                    status = PackageMonitorStatus.FAILED,
+                    message = events.callbackMessage ?: defaultFailureMessage(type),
+                )
+            }
+        } else if (isForeground && events.confirmUiLaunched && tracker.isGraceEligible(events, nowMs, confirmLaunchStallGraceMs)) {
+            if (tracker.foregroundReturnedAtMs == null) {
+                tracker.foregroundReturnedAtMs = nowMs
+            }
+            if (nowMs - tracker.foregroundReturnedAtMs!! >= foregroundGraceMs) {
+                return PackageMonitorOutcome(
+                    status = PackageMonitorStatus.CANCELLED,
+                    message = defaultCancelMessage(type),
+                )
+            }
+        } else {
+            tracker.foregroundReturnedAtMs = null
+        }
+
+        if (nowMs >= deadlineMs) {
+            return PackageMonitorOutcome(
+                status = PackageMonitorStatus.TIMED_OUT,
+                message = "等待系统确认超时（${totalTimeoutMs / 1000} 秒）",
+            )
+        }
+        return null
     }
 
     private fun isTargetCompleted(
@@ -236,41 +246,30 @@ internal class PackageOperationMonitor(
             current.versionCode != baseline.versionCode
     }
 
-    private fun isGraceCountdownEligible(
-        sawBackground: Boolean,
-        isForeground: Boolean,
-        confirmUiLaunched: Boolean,
-        confirmUiLaunchedAtMs: Long?,
-        nowMs: Long,
-    ): Boolean {
-        if (!isForeground) return false
-        if (sawBackground) return true
-        return confirmUiLaunched &&
-            confirmUiLaunchedAtMs != null &&
-            nowMs - confirmUiLaunchedAtMs >= confirmLaunchStallGraceMs
-    }
-
     private fun computeNextWaitMs(
         nowMs: Long,
         deadlineMs: Long,
-        completedDetectedAtMs: Long?,
-        foregroundReturnedAtMs: Long?,
         foregroundGraceMs: Long,
-        sawBackground: Boolean,
-        isForeground: Boolean,
-        confirmUiLaunched: Boolean,
-        confirmUiLaunchedAtMs: Long?,
+        tracker: MonitorProgressState,
+        events: SessionEventSnapshot,
     ): Long {
         var next = minOf(pollIntervalMs, (deadlineMs - nowMs).coerceAtLeast(1L))
-        if (completedDetectedAtMs != null) {
-            val wrapUpRemaining = (completedDetectedAtMs + offscreenCompletionWrapUpMs) - nowMs
+        val terminalAtMs = tracker.completedDetectedAtMs ?: tracker.terminalFailureDetectedAtMs
+        if (terminalAtMs != null) {
+            val wrapUpRemaining = (terminalAtMs + offscreenCompletionWrapUpMs) - nowMs
             next = minOf(next, wrapUpRemaining.coerceAtLeast(1L))
         }
-        if (foregroundReturnedAtMs != null) {
-            val graceRemaining = (foregroundReturnedAtMs + foregroundGraceMs) - nowMs
+        val returnedAtMs = tracker.foregroundReturnedAtMs
+        if (returnedAtMs != null) {
+            val graceRemaining = (returnedAtMs + foregroundGraceMs) - nowMs
             next = minOf(next, graceRemaining.coerceAtLeast(1L))
-        } else if (confirmUiLaunched && !sawBackground && confirmUiLaunchedAtMs != null && isForeground) {
-            val stallRemaining = (confirmUiLaunchedAtMs + confirmLaunchStallGraceMs) - nowMs
+        } else if (
+            events.confirmUiLaunched &&
+            !tracker.sawBackgroundAfterConfirm &&
+            events.confirmUiLaunchedAtMs != null &&
+            tracker.lastObservedForeground
+        ) {
+            val stallRemaining = (events.confirmUiLaunchedAtMs + confirmLaunchStallGraceMs) - nowMs
             next = minOf(next, stallRemaining.coerceAtLeast(1L))
         }
         return next.coerceAtLeast(1L)
@@ -291,9 +290,68 @@ internal class PackageOperationMonitor(
         PackageOperationType.INSTALL -> "无法拉起系统安装确认界面"
     }
 
+    private class MonitorProgressState(
+        private val fallbackBaselineForeground: ForegroundStateSnapshot,
+    ) {
+        var confirmBaseline: ForegroundStateSnapshot? = null
+        var sawBackgroundAfterConfirm: Boolean = false
+        var lastObservedForeground: Boolean = fallbackBaselineForeground.isResumed
+        var completedDetectedAtMs: Long? = null
+        var terminalFailureDetectedAtMs: Long? = null
+        var foregroundReturnedAtMs: Long? = null
+
+        fun syncConfirmBaseline(
+            events: SessionEventSnapshot,
+            currentForeground: ForegroundStateSnapshot,
+        ) {
+            if (events.confirmUiLaunched && confirmBaseline == null) {
+                confirmBaseline = events.confirmPreLaunchForeground ?: fallbackBaselineForeground
+                val baseline = confirmBaseline!!
+                if (!currentForeground.isResumed ||
+                    currentForeground.pauseCount > baseline.pauseCount ||
+                    currentForeground.focusLossCount > baseline.focusLossCount
+                ) {
+                    sawBackgroundAfterConfirm = true
+                }
+            }
+        }
+
+        fun updateVisibility(
+            fgSnapshot: ForegroundStateSnapshot,
+            confirmUiLaunched: Boolean,
+            isForeground: Boolean,
+        ) {
+            lastObservedForeground = isForeground
+            if (!isForeground) {
+                foregroundReturnedAtMs = null
+            }
+            if (confirmUiLaunched) {
+                val baseline = confirmBaseline ?: fallbackBaselineForeground
+                if (!fgSnapshot.isResumed ||
+                    fgSnapshot.pauseCount > baseline.pauseCount ||
+                    fgSnapshot.focusLossCount > baseline.focusLossCount
+                ) {
+                    sawBackgroundAfterConfirm = true
+                }
+            }
+        }
+
+        fun isGraceEligible(
+            events: SessionEventSnapshot,
+            nowMs: Long,
+            confirmLaunchStallGraceMs: Long,
+        ): Boolean {
+            if (!lastObservedForeground || !events.confirmUiLaunched) return false
+            if (sawBackgroundAfterConfirm) return true
+            val launchedAt = events.confirmUiLaunchedAtMs ?: return false
+            return nowMs - launchedAt >= confirmLaunchStallGraceMs
+        }
+    }
+
     private data class SessionEventSnapshot(
         val confirmUiLaunched: Boolean,
         val confirmUiLaunchedAtMs: Long?,
+        val confirmPreLaunchForeground: ForegroundStateSnapshot?,
         val packageRemovedBroadcast: Boolean,
         val packageUpdatedBroadcast: Boolean,
         val callbackSucceeded: Boolean,
@@ -308,6 +366,7 @@ internal class PackageOperationMonitor(
         private val lock = Any()
         private var confirmUiLaunched = false
         private var confirmUiLaunchedAtMs: Long? = null
+        private var confirmPreLaunchForeground: ForegroundStateSnapshot? = null
         private var packageRemovedBroadcast = false
         private var packageUpdatedBroadcast = false
         private var callbackSucceeded = false
@@ -316,11 +375,12 @@ internal class PackageOperationMonitor(
         private var callbackMessage: String? = null
         private var wakeupPending = false
 
-        override fun notifyConfirmUiLaunched() {
+        override fun notifyConfirmUiLaunched(preLaunchForeground: ForegroundStateSnapshot?) {
             synchronized(lock) {
                 if (!confirmUiLaunched) {
                     confirmUiLaunched = true
                     confirmUiLaunchedAtMs = waiter.nowMs()
+                    confirmPreLaunchForeground = preLaunchForeground
                 }
                 wakeupPending = true
             }
@@ -387,6 +447,7 @@ internal class PackageOperationMonitor(
             SessionEventSnapshot(
                 confirmUiLaunched = confirmUiLaunched,
                 confirmUiLaunchedAtMs = confirmUiLaunchedAtMs,
+                confirmPreLaunchForeground = confirmPreLaunchForeground,
                 packageRemovedBroadcast = packageRemovedBroadcast,
                 packageUpdatedBroadcast = packageUpdatedBroadcast,
                 callbackSucceeded = callbackSucceeded,
