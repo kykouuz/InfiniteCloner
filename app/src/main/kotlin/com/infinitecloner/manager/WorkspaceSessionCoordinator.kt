@@ -15,8 +15,7 @@ internal sealed class PackagePresenceRequirement {
     ) : PackagePresenceRequirement()
 
     data class GroupAction(
-        val sourcePackageName: String,
-        val sourceDisplayName: String,
+        val source: RequiredPackage,
         val requireSourceInstalled: Boolean,
         val clonePackageNames: List<String>,
     ) : PackagePresenceRequirement()
@@ -30,25 +29,33 @@ internal sealed class PackagePresenceResult {
     ) : PackagePresenceResult()
 }
 
+internal data class WorkspaceLoadResult(
+    val snapshot: ManagerWorkspaceSnapshot,
+    val fromCache: Boolean,
+)
+
 internal data class OperationRefreshOutcome<T>(
     val result: Result<T>,
     val refreshedSnapshot: ManagerWorkspaceSnapshot?,
 )
 
 /**
- * Coordinates workspace snapshot cold-start cache reads, live device refreshes,
- * stale-entry click verification, and post-operation cache synchronization.
+ * Coordinates cache-first workspace startup, stale-entry click verification,
+ * and post-operation cache synchronization.
  */
 internal class WorkspaceSessionCoordinator(
     private val readCachedSnapshot: () -> ManagerWorkspaceSnapshot?,
-    private val refreshLiveSnapshot: () -> ManagerWorkspaceSnapshot,
+    @PublishedApi internal val refreshLiveSnapshot: () -> ManagerWorkspaceSnapshot,
     private val checkPackageInstalled: (String) -> Boolean,
 ) {
-    fun loadCachedSnapshot(): ManagerWorkspaceSnapshot? =
-        runCatching { readCachedSnapshot() }.getOrNull()
-
-    fun refreshWorkspace(): ManagerWorkspaceSnapshot =
-        refreshLiveSnapshot()
+    fun loadInitial(onBeforeLiveScan: () -> Unit = {}): WorkspaceLoadResult {
+        val cached = runCatching { readCachedSnapshot() }.getOrNull()
+        if (cached != null) {
+            return WorkspaceLoadResult(snapshot = cached, fromCache = true)
+        }
+        onBeforeLiveScan()
+        return WorkspaceLoadResult(snapshot = refreshLiveSnapshot(), fromCache = false)
+    }
 
     fun verifyPackagePresenceOrRefresh(
         requirement: PackagePresenceRequirement,
@@ -71,11 +78,6 @@ internal class WorkspaceSessionCoordinator(
         } catch (err: Throwable) {
             Result.failure(err)
         }
-        return finishOperationWithRefresh(opResult)
-    }
-
-    @PublishedApi
-    internal fun <T> finishOperationWithRefresh(opResult: Result<T>): OperationRefreshOutcome<T> {
         val refreshed = runCatching { refreshLiveSnapshot() }.getOrNull()
         return OperationRefreshOutcome(
             result = opResult,
@@ -89,10 +91,10 @@ internal class WorkspaceSessionCoordinator(
                 requirement.packages.firstOrNull { !checkPackageInstalled(it.packageName) }?.displayName
 
             is PackagePresenceRequirement.GroupAction -> {
-                if (requirement.requireSourceInstalled && !checkPackageInstalled(requirement.sourcePackageName)) {
-                    requirement.sourceDisplayName
+                if (requirement.requireSourceInstalled && !checkPackageInstalled(requirement.source.packageName)) {
+                    requirement.source.displayName
                 } else if (requirement.clonePackageNames.none { checkPackageInstalled(it) }) {
-                    "${requirement.sourceDisplayName}的分身实例"
+                    "${requirement.source.displayName}的分身实例"
                 } else {
                     null
                 }

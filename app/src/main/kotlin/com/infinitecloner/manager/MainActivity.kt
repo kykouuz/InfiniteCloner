@@ -206,7 +206,7 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
 
         updateShizukuStatusUi()
         renderTabChrome()
-        loadInitialState()
+        loadWorkspaceState(preferCache = true)
     }
 
     override fun onStart() {
@@ -225,7 +225,7 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
         updateShizukuStatusUi()
         if (hasCompletedInitialLoad && hasPausedAfterInitialLoad && busyOperationLabel == null) {
             hasPausedAfterInitialLoad = false
-            refreshLiveState(silentStatus = true)
+            loadWorkspaceState(preferCache = false, silentStatus = true)
         }
     }
 
@@ -312,60 +312,52 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
         }
     }
 
-    private fun loadInitialState() {
-        loadStateJob?.cancel()
-        loadStateJob = lifecycleScope.launch {
-            val startMs = SystemClock.elapsedRealtime()
-            val cached = withContext(Dispatchers.IO) {
-                workspaceCoordinator.loadCachedSnapshot()
-            }
-            if (isFinishing || isDestroyed) return@launch
-            if (cached != null) {
-                val elapsedMs = SystemClock.elapsedRealtime() - startMs
-                Log.i(
-                    TAG,
-                    "Cold start rendered from SQLite workspace cache in ${elapsedMs}ms " +
-                        "(${cached.cloneGroups.size} clone groups, ${cached.sourceApps.size} source apps)",
-                )
-                applyLoadedSnapshot(cached)
-                return@launch
-            }
-
-            Log.i(TAG, "SQLite workspace cache miss/empty; running full package scan")
-            if (busyOperationLabel == null) {
-                tvStatusBar.text = "正在扫描已装分身实例与第三方源应用…"
-            }
-            val fresh = withContext(Dispatchers.IO) {
-                workspaceCoordinator.refreshWorkspace()
-            }
-            if (isFinishing || isDestroyed) return@launch
-            val elapsedMs = SystemClock.elapsedRealtime() - startMs
-            Log.i(
-                TAG,
-                "Full workspace scan completed and cached to SQLite in ${elapsedMs}ms " +
-                    "(${fresh.cloneGroups.size} clone groups, ${fresh.sourceApps.size} source apps)",
-            )
-            applyLoadedSnapshot(fresh)
-        }
-    }
-
-    private fun refreshLiveState(
+    private fun loadWorkspaceState(
+        preferCache: Boolean = false,
         silentStatus: Boolean = false,
         statusBannerOverride: String? = null,
     ) {
         if (statusBannerOverride != null) {
             recentOperationBanner = statusBannerOverride
         }
-        if (!silentStatus && busyOperationLabel == null) {
+        if (!preferCache && !silentStatus && busyOperationLabel == null) {
             tvStatusBar.text = "正在扫描已装分身实例与第三方源应用…"
         }
         loadStateJob?.cancel()
         loadStateJob = lifecycleScope.launch {
-            val snapshot = withContext(Dispatchers.IO) {
-                workspaceCoordinator.refreshWorkspace()
+            val startMs = SystemClock.elapsedRealtime()
+            val result = withContext(Dispatchers.IO) {
+                if (preferCache) {
+                    workspaceCoordinator.loadInitial {
+                        Log.i(TAG, "SQLite workspace cache miss/empty; running full package scan")
+                        runOnUiThread {
+                            if (!isFinishing && !isDestroyed && busyOperationLabel == null) {
+                                tvStatusBar.text = "正在扫描已装分身实例与第三方源应用…"
+                            }
+                        }
+                    }
+                } else {
+                    WorkspaceLoadResult(
+                        snapshot = orchestrator.loadWorkspaceSnapshot(),
+                        fromCache = false,
+                    )
+                }
             }
             if (isFinishing || isDestroyed) return@launch
-            applyLoadedSnapshot(snapshot)
+            if (preferCache) {
+                val elapsedMs = SystemClock.elapsedRealtime() - startMs
+                val sourceDesc = if (result.fromCache) {
+                    "Cold start rendered from SQLite workspace cache"
+                } else {
+                    "Full workspace scan completed and cached to SQLite"
+                }
+                Log.i(
+                    TAG,
+                    "$sourceDesc in ${elapsedMs}ms " +
+                        "(${result.snapshot.cloneGroups.size} clone groups, ${result.snapshot.sourceApps.size} source apps)",
+                )
+            }
+            applyLoadedSnapshot(result.snapshot)
         }
     }
 
@@ -477,38 +469,9 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
     }
 
     override fun onAddClone(group: InstalledCloneGroup) {
-        val cachedCatalogItem = allSourceApps.firstOrNull { it.packageName == group.sourcePackageName }
-        guardAndPrepareOnIo(
-            requirement = PackagePresenceRequirement.AllRequired(
-                listOf(RequiredPackage(group.sourcePackageName, group.sourceDisplayName)),
-            ),
-            prepareOnIo = {
-                val catalogItem = cachedCatalogItem
-                    ?: workspaceCoordinator.refreshWorkspace()
-                        .sourceApps
-                        .firstOrNull { it.packageName == group.sourcePackageName }
-                val occupiedSlots = if (catalogItem != null) {
-                    orchestrator.findOccupiedSlots(catalogItem.packageName)
-                } else {
-                    emptySet()
-                }
-                catalogItem to occupiedSlots
-            },
-            onReady = { (catalogItem, occupiedSlots) ->
-                if (catalogItem == null || !catalogItem.canCreateClone) {
-                    val reason = catalogItem?.incompatibilityReason ?: "正版源应用未安装或暂不支持创建分身"
-                    Toast.makeText(this, reason, Toast.LENGTH_SHORT).show()
-                    return@guardAndPrepareOnIo
-                }
-                BatchCreateDialogHelper.show(
-                    activity = this,
-                    packageManager = packageManager,
-                    item = catalogItem,
-                    occupiedSlots = occupiedSlots,
-                    installMode = orchestrator.currentInstallMode(),
-                    onConfirm = { count, remark -> startBatchCreation(catalogItem, count, remark) },
-                )
-            },
+        openBatchCreateForSource(
+            source = RequiredPackage(group.sourcePackageName, group.sourceDisplayName),
+            cachedCatalogItem = allSourceApps.firstOrNull { it.packageName == group.sourcePackageName },
         )
     }
 
@@ -578,8 +541,7 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
     override fun onUpgradeGroup(group: InstalledCloneGroup) {
         guardAndPrepareOnIo(
             requirement = PackagePresenceRequirement.GroupAction(
-                sourcePackageName = group.sourcePackageName,
-                sourceDisplayName = group.sourceDisplayName,
+                source = RequiredPackage(group.sourcePackageName, group.sourceDisplayName),
                 requireSourceInstalled = true,
                 clonePackageNames = group.clones.map { it.clonePackageName },
             ),
@@ -613,8 +575,7 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
     override fun onUninstallGroup(group: InstalledCloneGroup) {
         guardAndPrepareOnIo(
             requirement = PackagePresenceRequirement.GroupAction(
-                sourcePackageName = group.sourcePackageName,
-                sourceDisplayName = group.sourceDisplayName,
+                source = RequiredPackage(group.sourcePackageName, group.sourceDisplayName),
                 requireSourceInstalled = false,
                 clonePackageNames = group.clones.map { it.clonePackageName },
             ),
@@ -841,19 +802,43 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
 
     private fun openBatchCreateDialog(item: SourceAppCatalogItem) {
         if (!item.canCreateClone) return
+        openBatchCreateForSource(
+            source = RequiredPackage(item.packageName, item.displayName),
+            cachedCatalogItem = item,
+        )
+    }
+
+    private fun openBatchCreateForSource(
+        source: RequiredPackage,
+        cachedCatalogItem: SourceAppCatalogItem?,
+    ) {
         guardAndPrepareOnIo(
-            requirement = PackagePresenceRequirement.AllRequired(
-                listOf(RequiredPackage(item.packageName, item.displayName)),
-            ),
-            prepareOnIo = { orchestrator.findOccupiedSlots(item.packageName) },
-            onReady = { occupiedSlots ->
+            requirement = PackagePresenceRequirement.AllRequired(listOf(source)),
+            prepareOnIo = {
+                val catalogItem = cachedCatalogItem
+                    ?: orchestrator.loadWorkspaceSnapshot()
+                        .sourceApps
+                        .firstOrNull { it.packageName == source.packageName }
+                val occupiedSlots = if (catalogItem != null && catalogItem.canCreateClone) {
+                    orchestrator.findOccupiedSlots(catalogItem.packageName)
+                } else {
+                    emptySet()
+                }
+                catalogItem to occupiedSlots
+            },
+            onReady = { (catalogItem, occupiedSlots) ->
+                if (catalogItem == null || !catalogItem.canCreateClone) {
+                    val reason = catalogItem?.incompatibilityReason ?: "正版源应用未安装或暂不支持创建分身"
+                    Toast.makeText(this@MainActivity, reason, Toast.LENGTH_SHORT).show()
+                    return@guardAndPrepareOnIo
+                }
                 BatchCreateDialogHelper.show(
                     activity = this@MainActivity,
                     packageManager = packageManager,
-                    item = item,
+                    item = catalogItem,
                     occupiedSlots = occupiedSlots,
                     installMode = orchestrator.currentInstallMode(),
-                    onConfirm = { count, remark -> startBatchCreation(item, count, remark) },
+                    onConfirm = { count, remark -> startBatchCreation(catalogItem, count, remark) },
                 )
             },
         )
@@ -972,7 +957,7 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
             } catch (ce: CancellationException) {
                 if (!opCompleted) {
                     withContext(NonCancellable + Dispatchers.IO) {
-                        runCatching { workspaceCoordinator.refreshWorkspace() }
+                        runCatching { orchestrator.loadWorkspaceSnapshot() }
                     }
                 }
                 throw ce
@@ -999,7 +984,7 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
         tvStatusBar.text = summary
         Toast.makeText(this, summary, Toast.LENGTH_LONG).show()
         if (refreshedSnapshot == null) {
-            refreshLiveState(silentStatus = true, statusBannerOverride = summary)
+            loadWorkspaceState(preferCache = false, silentStatus = true, statusBannerOverride = summary)
         }
     }
 

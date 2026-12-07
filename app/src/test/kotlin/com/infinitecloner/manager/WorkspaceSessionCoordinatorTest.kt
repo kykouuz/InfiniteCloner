@@ -9,7 +9,6 @@ import com.infinitecloner.core.clone.InstalledCloneInfo
 import com.infinitecloner.core.clone.ManagerWorkspaceSnapshot
 import com.infinitecloner.core.clone.SourceAppCatalogItem
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -34,22 +33,29 @@ class WorkspaceSessionCoordinatorTest {
             checkPackageInstalled = { true },
         )
 
-        // Cache hit: zero live scans
-        assertEquals(cachedSnapshot, coordinator.loadCachedSnapshot())
+        // Cache hit: zero live scans, onBeforeLiveScan not invoked
+        var beforeScanCallbacks = 0
+        val hit = coordinator.loadInitial { beforeScanCallbacks++ }
+        assertEquals(WorkspaceLoadResult(cachedSnapshot, fromCache = true), hit)
+        assertEquals(0, beforeScanCallbacks)
         assertEquals(0, liveScanCalls)
 
-        // Cache error: safely returns null so caller can fall back to live scan
+        // Cache error: safely falls back to live scan
         throwOnCacheRead = true
-        assertNull(coordinator.loadCachedSnapshot())
-        assertEquals(0, liveScanCalls)
+        val afterError = coordinator.loadInitial { beforeScanCallbacks++ }
+        assertEquals(1, beforeScanCallbacks)
+        assertEquals(1, liveScanCalls)
+        assertEquals(false, afterError.fromCache)
+        assertTrue(afterError.snapshot.sourceApps.any { it.packageName == "com.vanished.app" })
 
-        // Cache miss -> explicit refreshLiveSnapshot scans once
+        // Cache miss -> falls back to live scan
         throwOnCacheRead = false
         cachedValue = null
-        assertNull(coordinator.loadCachedSnapshot())
-        val fresh = coordinator.refreshWorkspace()
-        assertEquals(1, liveScanCalls)
-        assertTrue(fresh.sourceApps.any { it.packageName == "com.vanished.app" })
+        val afterMiss = coordinator.loadInitial { beforeScanCallbacks++ }
+        assertEquals(2, beforeScanCallbacks)
+        assertEquals(2, liveScanCalls)
+        assertEquals(false, afterMiss.fromCache)
+        assertTrue(afterMiss.snapshot.sourceApps.any { it.packageName == "com.vanished.app" })
     }
 
     @Test
@@ -108,8 +114,7 @@ class WorkspaceSessionCoordinatorTest {
         installedPackages.remove("com.infinitecloner.clone.mark_via.s1")
         val missingGroupClones = coordinator.verifyPackagePresenceOrRefresh(
             PackagePresenceRequirement.GroupAction(
-                sourcePackageName = "mark.via",
-                sourceDisplayName = "Via",
+                source = RequiredPackage("mark.via", "Via"),
                 requireSourceInstalled = false,
                 clonePackageNames = listOf("com.infinitecloner.clone.mark_via.s1"),
             ),
