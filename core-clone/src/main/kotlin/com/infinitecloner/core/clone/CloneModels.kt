@@ -8,6 +8,12 @@ enum class AbiCompatibility {
     INCOMPATIBLE_32BIT_ONLY,
 }
 
+data class InstalledPackageFingerprint(
+    val packageName: String,
+    val versionCode: Long,
+    val lastUpdateTimeMs: Long,
+)
+
 data class InstalledSourceApp(
     val packageName: String,
     val displayName: String,
@@ -143,6 +149,8 @@ data class InstalledCloneInfo(
     val addedForegroundServiceTypes: Int = 0,
     val cloneVersionCode: Long = 0L,
     val lastUpdateTimeMs: Long = 0L,
+    val installedPermissions: List<String>? = null,
+    val installedForegroundServiceTypes: Int? = null,
 )
 
 data class InstalledCloneGroup(
@@ -158,11 +166,36 @@ data class InstalledCloneGroup(
     val sourceLastUpdateTimeMs: Long? = null,
 )
 
+data class WorkspaceCacheDelta(
+    val signingCertificateSha256: String,
+    val upsertedSourceApps: List<SourceAppCatalogItem> = emptyList(),
+    val removedSourcePackages: Set<String> = emptySet(),
+    val upsertedCloneGroups: List<InstalledCloneGroup> = emptyList(),
+    val removedCloneGroupPackages: Set<String> = emptySet(),
+    val removedClonePackages: Set<String> = emptySet(),
+)
+
 interface WorkspaceSnapshotCache {
     fun readSnapshot(): ManagerWorkspaceSnapshot?
     fun replaceSnapshot(snapshot: ManagerWorkspaceSnapshot)
+    fun applyDelta(delta: WorkspaceCacheDelta, fallbackSnapshot: ManagerWorkspaceSnapshot) {
+        replaceSnapshot(fallbackSnapshot)
+    }
     fun clear()
 }
+
+enum class WorkspaceSyncOutcomeKind {
+    UNCHANGED,
+    INCREMENTAL_UPDATED,
+    FULL_REBUILT,
+}
+
+data class WorkspaceSyncResult(
+    val snapshot: ManagerWorkspaceSnapshot,
+    val outcome: WorkspaceSyncOutcomeKind,
+    val changedPackageCount: Int = 0,
+    val removedPackageCount: Int = 0,
+)
 
 data class ManagerWorkspaceSnapshot(
     val signingCertificateSha256: String,
@@ -384,6 +417,18 @@ class IncompatibleSourceAppException(
 
 interface ClonePlatformGateway {
     fun listInstalledApps(): List<InstalledSourceApp>
+    fun listPackageFingerprints(): List<InstalledPackageFingerprint> =
+        listInstalledApps().map {
+            InstalledPackageFingerprint(
+                packageName = it.packageName,
+                versionCode = it.versionCode,
+                lastUpdateTimeMs = it.lastUpdateTimeMs,
+            )
+        }
+    fun loadInstalledAppsByPackageNames(packageNames: Set<String>): List<InstalledSourceApp> {
+        if (packageNames.isEmpty()) return emptyList()
+        return listInstalledApps().filter { it.packageName in packageNames }
+    }
     fun isPackageInstalled(packageName: String): Boolean =
         listInstalledApps().any { it.packageName == packageName }
     fun requestInstallApk(apkFile: File, clonePackageName: String): Boolean

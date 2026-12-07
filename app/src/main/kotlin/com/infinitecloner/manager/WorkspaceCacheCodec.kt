@@ -6,6 +6,7 @@ import com.infinitecloner.core.clone.InstalledCloneGroup
 import com.infinitecloner.core.clone.InstalledCloneInfo
 import com.infinitecloner.core.clone.ManagerWorkspaceSnapshot
 import com.infinitecloner.core.clone.SourceAppCatalogItem
+import com.infinitecloner.core.clone.WorkspaceCacheDelta
 import com.infinitecloner.core.runtime.VirtualDeviceProfile
 
 internal data class CachedWorkspaceMetaRow(
@@ -59,6 +60,8 @@ internal data class CachedCloneInstanceRow(
     val syncStatus: String,
     val addedPermissionsJson: String,
     val addedForegroundServiceTypes: Int,
+    val installedPermissionsJson: String? = null,
+    val installedForegroundServiceTypes: Int? = null,
 )
 
 internal data class WorkspaceCacheRows(
@@ -68,9 +71,20 @@ internal data class WorkspaceCacheRows(
     val cloneInstances: List<CachedCloneInstanceRow>,
 )
 
+internal data class WorkspaceCacheDeltaRows(
+    val signingCertificateSha256: String,
+    val updatedAtMs: Long,
+    val upsertedSourceApps: List<CachedSourceAppRow>,
+    val removedSourcePackages: Set<String>,
+    val upsertedCloneGroups: List<CachedCloneGroupRow>,
+    val upsertedCloneInstances: List<CachedCloneInstanceRow>,
+    val removedCloneGroupPackages: Set<String>,
+    val removedClonePackages: Set<String>,
+)
+
 internal object WorkspaceCacheSchema {
     const val DATABASE_NAME = "workspace_cache.db"
-    const val DATABASE_VERSION = 1
+    const val DATABASE_VERSION = 2
 
     const val TABLE_META = "workspace_meta"
     const val TABLE_SOURCE_APPS = "cached_source_apps"
@@ -122,6 +136,8 @@ internal object WorkspaceCacheSchema {
     const val CLONE_COL_SYNC_STATUS = "sync_status"
     const val CLONE_COL_ADDED_PERMISSIONS = "added_permissions"
     const val CLONE_COL_ADDED_FGS_TYPES = "added_foreground_service_types"
+    const val CLONE_COL_INSTALLED_PERMISSIONS = "installed_permissions"
+    const val CLONE_COL_INSTALLED_FGS_TYPES = "installed_foreground_service_types"
 
     val TABLES_IN_DELETE_ORDER = listOf(
         TABLE_CLONE_INSTANCES,
@@ -186,7 +202,9 @@ internal object WorkspaceCacheSchema {
             $CLONE_COL_PROFILE_DIGEST TEXT NOT NULL,
             $CLONE_COL_SYNC_STATUS TEXT NOT NULL,
             $CLONE_COL_ADDED_PERMISSIONS TEXT NOT NULL,
-            $CLONE_COL_ADDED_FGS_TYPES INTEGER NOT NULL
+            $CLONE_COL_ADDED_FGS_TYPES INTEGER NOT NULL,
+            $CLONE_COL_INSTALLED_PERMISSIONS TEXT,
+            $CLONE_COL_INSTALLED_FGS_TYPES INTEGER
         )
         """.trimIndent(),
         """
@@ -212,58 +230,10 @@ internal object WorkspaceCacheRecordCodec {
             signingCertificateSha256 = snapshot.signingCertificateSha256,
             updatedAtMs = updatedAtMs,
         )
-        val sourceRows = snapshot.sourceApps.map { item ->
-            CachedSourceAppRow(
-                packageName = item.packageName,
-                displayName = item.displayName,
-                versionName = item.versionName,
-                versionCode = item.versionCode,
-                lastUpdateTimeMs = item.lastUpdateTimeMs,
-                abiCompatibility = item.abiCompatibility.name,
-                incompatibilityReason = item.incompatibilityReason,
-                splitApkCount = item.splitApkCount,
-                installedCloneCount = item.installedCloneCount,
-            )
-        }
-        val groupRows = snapshot.cloneGroups.map { group ->
-            CachedCloneGroupRow(
-                sourcePackageName = group.sourcePackageName,
-                sourceDisplayName = group.sourceDisplayName,
-                sourceVersionName = group.sourceVersionName,
-                sourceVersionCode = group.sourceVersionCode,
-                sourceLastUpdateTimeMs = group.sourceLastUpdateTimeMs,
-                isSourceInstalled = group.isSourceInstalled,
-                needsOverlayUpgrade = group.needsOverlayUpgrade,
-                hasVersionUpdate = group.hasVersionUpdate,
-                pendingUpgradeCount = group.pendingUpgradeCount,
-            )
-        }
+        val sourceRows = snapshot.sourceApps.map(::encodeSourceAppRow)
+        val groupRows = snapshot.cloneGroups.map(::encodeCloneGroupRow)
         val cloneRows = snapshot.cloneGroups.flatMap { group ->
-            group.clones.map { clone ->
-                CachedCloneInstanceRow(
-                    clonePackageName = clone.clonePackageName,
-                    sourcePackageName = clone.sourcePackageName,
-                    sourceDisplayName = clone.sourceDisplayName,
-                    displayName = clone.displayName,
-                    slotNumber = clone.slotNumber,
-                    remark = clone.remark,
-                    seedVersion = clone.seedVersion,
-                    builtForSourceVersionCode = clone.builtForSourceVersionCode,
-                    currentSourceVersionCode = clone.currentSourceVersionCode,
-                    currentSourceVersionName = clone.currentSourceVersionName,
-                    cloneVersionCode = clone.cloneVersionCode,
-                    lastUpdateTimeMs = clone.lastUpdateTimeMs,
-                    virtualAndroidId = clone.virtualDeviceProfile?.androidId,
-                    virtualOaid = clone.virtualDeviceProfile?.oaid,
-                    virtualVaid = clone.virtualDeviceProfile?.vaid,
-                    virtualAaid = clone.virtualDeviceProfile?.aaid,
-                    virtualHardwareSerial = clone.virtualDeviceProfile?.hardwareSerial,
-                    profileDigest = clone.profileDigest,
-                    syncStatus = clone.syncStatus.name,
-                    addedPermissionsJson = encodePermissionsJson(clone.addedPermissions),
-                    addedForegroundServiceTypes = clone.addedForegroundServiceTypes,
-                )
-            }
+            group.clones.map(::encodeCloneInstanceRow)
         }
         return WorkspaceCacheRows(
             meta = meta,
@@ -272,6 +242,80 @@ internal object WorkspaceCacheRecordCodec {
             cloneInstances = cloneRows,
         )
     }
+
+    fun encodeDelta(
+        delta: WorkspaceCacheDelta,
+        updatedAtMs: Long,
+    ): WorkspaceCacheDeltaRows {
+        require(delta.signingCertificateSha256.isNotBlank()) {
+            "signingCertificateSha256 must not be blank"
+        }
+        return WorkspaceCacheDeltaRows(
+            signingCertificateSha256 = delta.signingCertificateSha256,
+            updatedAtMs = updatedAtMs,
+            upsertedSourceApps = delta.upsertedSourceApps.map(::encodeSourceAppRow),
+            removedSourcePackages = delta.removedSourcePackages,
+            upsertedCloneGroups = delta.upsertedCloneGroups.map(::encodeCloneGroupRow),
+            upsertedCloneInstances = delta.upsertedCloneGroups.flatMap { group ->
+                group.clones.map(::encodeCloneInstanceRow)
+            },
+            removedCloneGroupPackages = delta.removedCloneGroupPackages,
+            removedClonePackages = delta.removedClonePackages,
+        )
+    }
+
+    private fun encodeSourceAppRow(item: SourceAppCatalogItem): CachedSourceAppRow =
+        CachedSourceAppRow(
+            packageName = item.packageName,
+            displayName = item.displayName,
+            versionName = item.versionName,
+            versionCode = item.versionCode,
+            lastUpdateTimeMs = item.lastUpdateTimeMs,
+            abiCompatibility = item.abiCompatibility.name,
+            incompatibilityReason = item.incompatibilityReason,
+            splitApkCount = item.splitApkCount,
+            installedCloneCount = item.installedCloneCount,
+        )
+
+    private fun encodeCloneGroupRow(group: InstalledCloneGroup): CachedCloneGroupRow =
+        CachedCloneGroupRow(
+            sourcePackageName = group.sourcePackageName,
+            sourceDisplayName = group.sourceDisplayName,
+            sourceVersionName = group.sourceVersionName,
+            sourceVersionCode = group.sourceVersionCode,
+            sourceLastUpdateTimeMs = group.sourceLastUpdateTimeMs,
+            isSourceInstalled = group.isSourceInstalled,
+            needsOverlayUpgrade = group.needsOverlayUpgrade,
+            hasVersionUpdate = group.hasVersionUpdate,
+            pendingUpgradeCount = group.pendingUpgradeCount,
+        )
+
+    private fun encodeCloneInstanceRow(clone: InstalledCloneInfo): CachedCloneInstanceRow =
+        CachedCloneInstanceRow(
+            clonePackageName = clone.clonePackageName,
+            sourcePackageName = clone.sourcePackageName,
+            sourceDisplayName = clone.sourceDisplayName,
+            displayName = clone.displayName,
+            slotNumber = clone.slotNumber,
+            remark = clone.remark,
+            seedVersion = clone.seedVersion,
+            builtForSourceVersionCode = clone.builtForSourceVersionCode,
+            currentSourceVersionCode = clone.currentSourceVersionCode,
+            currentSourceVersionName = clone.currentSourceVersionName,
+            cloneVersionCode = clone.cloneVersionCode,
+            lastUpdateTimeMs = clone.lastUpdateTimeMs,
+            virtualAndroidId = clone.virtualDeviceProfile?.androidId,
+            virtualOaid = clone.virtualDeviceProfile?.oaid,
+            virtualVaid = clone.virtualDeviceProfile?.vaid,
+            virtualAaid = clone.virtualDeviceProfile?.aaid,
+            virtualHardwareSerial = clone.virtualDeviceProfile?.hardwareSerial,
+            profileDigest = clone.profileDigest,
+            syncStatus = clone.syncStatus.name,
+            addedPermissionsJson = encodePermissionsJson(clone.addedPermissions),
+            addedForegroundServiceTypes = clone.addedForegroundServiceTypes,
+            installedPermissionsJson = clone.installedPermissions?.let(::encodePermissionsJson),
+            installedForegroundServiceTypes = clone.installedForegroundServiceTypes,
+        )
 
     fun decodeSnapshot(rows: WorkspaceCacheRows): ManagerWorkspaceSnapshot? {
         val meta = rows.meta
@@ -329,6 +373,10 @@ internal object WorkspaceCacheRecordCodec {
             val syncStatus = CloneVersionSyncStatus.valueOf(row.syncStatus)
             val profile = decodeVirtualDeviceProfile(row)
             val addedPermissions = decodePermissionsJson(row.addedPermissionsJson)
+            require((row.installedPermissionsJson == null) == (row.installedForegroundServiceTypes == null)) {
+                "Partially populated clone capabilities in cached clone ${row.clonePackageName}"
+            }
+            val installedPermissions = row.installedPermissionsJson?.let(::decodePermissionsJson)
 
             val info = InstalledCloneInfo(
                 sourcePackageName = row.sourcePackageName,
@@ -348,6 +396,8 @@ internal object WorkspaceCacheRecordCodec {
                 addedForegroundServiceTypes = row.addedForegroundServiceTypes,
                 cloneVersionCode = row.cloneVersionCode,
                 lastUpdateTimeMs = row.lastUpdateTimeMs,
+                installedPermissions = installedPermissions,
+                installedForegroundServiceTypes = row.installedForegroundServiceTypes,
             )
             clonesBySource.getOrPut(row.sourcePackageName) { mutableListOf() }.add(info)
         }

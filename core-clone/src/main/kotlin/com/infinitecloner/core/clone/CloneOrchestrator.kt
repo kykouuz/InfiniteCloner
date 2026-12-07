@@ -91,6 +91,267 @@ class CloneOrchestrator(
         return snapshot
     }
 
+    fun syncWorkspaceIncrementally(): WorkspaceSyncResult {
+        val cached = loadCachedWorkspaceSnapshot()
+        if (cached == null) {
+            val fullSnapshot = loadWorkspaceSnapshot()
+            return WorkspaceSyncResult(
+                snapshot = fullSnapshot,
+                outcome = WorkspaceSyncOutcomeKind.FULL_REBUILT,
+                changedPackageCount = fullSnapshot.sourceApps.size + fullSnapshot.cloneGroups.sumOf { it.clones.size },
+                removedPackageCount = 0,
+            )
+        }
+
+        val liveByPkg = platformGateway.listPackageFingerprints().associateBy { it.packageName }
+        val cachedFingerprints = collectCachedFingerprints(cached)
+        val removedPkgs = cachedFingerprints.keys - liveByPkg.keys
+        val addedOrUpdatedPkgs = liveByPkg.keys.filterTo(LinkedHashSet()) { pkg ->
+            cachedFingerprints[pkg] != liveByPkg[pkg]
+        }
+
+        if (removedPkgs.isEmpty() && addedOrUpdatedPkgs.isEmpty()) {
+            return WorkspaceSyncResult(
+                snapshot = cached,
+                outcome = WorkspaceSyncOutcomeKind.UNCHANGED,
+            )
+        }
+
+        return applyIncrementalDiff(
+            cached = cached,
+            liveByPkg = liveByPkg,
+            removedPkgs = removedPkgs,
+            addedOrUpdatedPkgs = addedOrUpdatedPkgs,
+        )
+    }
+
+    private fun applyIncrementalDiff(
+        cached: ManagerWorkspaceSnapshot,
+        liveByPkg: Map<String, InstalledPackageFingerprint>,
+        removedPkgs: Set<String>,
+        addedOrUpdatedPkgs: Set<String>,
+    ): WorkspaceSyncResult {
+        val removedSourcePkgs = removedPkgs.filterTo(LinkedHashSet()) { !it.startsWith(CLONE_PACKAGE_PREFIX) }
+        val removedClonePkgs = removedPkgs.filterTo(LinkedHashSet()) { it.startsWith(CLONE_PACKAGE_PREFIX) }
+        val changedSourcePkgs = addedOrUpdatedPkgs.filterTo(LinkedHashSet()) { !it.startsWith(CLONE_PACKAGE_PREFIX) }
+        val changedClonePkgs = addedOrUpdatedPkgs.filterTo(LinkedHashSet()) { it.startsWith(CLONE_PACKAGE_PREFIX) }
+
+        val loadedChangedByPkg = if (addedOrUpdatedPkgs.isNotEmpty()) {
+            platformGateway.loadInstalledAppsByPackageNames(addedOrUpdatedPkgs)
+                .associateBy { it.packageName }
+        } else {
+            emptyMap()
+        }
+
+        for (pkg in changedSourcePkgs) {
+            if (pkg !in loadedChangedByPkg) {
+                removedSourcePkgs += pkg
+            }
+        }
+        val parsedChangedClones = LinkedHashMap<String, Pair<InstalledSourceApp, CloneSeed>>()
+        for (pkg in changedClonePkgs) {
+            val cloneApp = loadedChangedByPkg[pkg]
+            val seed = cloneApp?.let { readCloneSeedFromApk(it.baseApkPath) }
+            if (cloneApp != null && seed != null) {
+                parsedChangedClones[pkg] = cloneApp to seed
+            } else {
+                removedClonePkgs += pkg
+            }
+        }
+
+        // Load details for unchanged source apps of newly changed clones, and for legacy cached clones missing manifest capabilities
+        val extraSourcePkgs = LinkedHashSet<String>()
+        for ((_, seed) in parsedChangedClones.values) {
+            val srcPkg = seed.targetPackageName
+            if (srcPkg in liveByPkg && srcPkg !in loadedChangedByPkg && srcPkg !in removedSourcePkgs) {
+                extraSourcePkgs += srcPkg
+            }
+        }
+        val extraClonePkgs = LinkedHashSet<String>()
+        for (group in cached.cloneGroups) {
+            if (group.sourcePackageName in changedSourcePkgs && group.sourcePackageName in loadedChangedByPkg) {
+                for (clone in group.clones) {
+                    if (clone.clonePackageName !in removedClonePkgs &&
+                        clone.clonePackageName !in parsedChangedClones &&
+                        (clone.installedPermissions == null || clone.installedForegroundServiceTypes == null)
+                    ) {
+                        extraClonePkgs += clone.clonePackageName
+                    }
+                }
+            }
+        }
+        val extraLoadedByPkg = if (extraSourcePkgs.isNotEmpty() || extraClonePkgs.isNotEmpty()) {
+            platformGateway.loadInstalledAppsByPackageNames(extraSourcePkgs + extraClonePkgs)
+                .associateBy { it.packageName }
+        } else {
+            emptyMap()
+        }
+
+        val sourcesByPkg = cached.sourceApps.associateByTo(LinkedHashMap()) { it.packageName }
+        for (pkg in removedSourcePkgs) {
+            sourcesByPkg.remove(pkg)
+        }
+        val updatedSourcesByPkg = LinkedHashMap<String, SourceAppCatalogItem>()
+        for (pkg in changedSourcePkgs) {
+            val app = loadedChangedByPkg[pkg] ?: continue
+            val item = buildSourceCatalogItem(app, installedCloneCount = 0)
+            sourcesByPkg[pkg] = item
+            updatedSourcesByPkg[pkg] = item
+        }
+
+        val groupsBySourcePkg = cached.cloneGroups.associateByTo(LinkedHashMap()) { it.sourcePackageName }
+        val affectedGroupSourcePkgs = LinkedHashSet<String>()
+        for (group in cached.cloneGroups) {
+            if (group.sourcePackageName in removedSourcePkgs ||
+                group.sourcePackageName in changedSourcePkgs ||
+                group.clones.any { it.clonePackageName in removedClonePkgs || it.clonePackageName in changedClonePkgs }
+            ) {
+                affectedGroupSourcePkgs += group.sourcePackageName
+            }
+        }
+        for ((_, seed) in parsedChangedClones.values) {
+            affectedGroupSourcePkgs += seed.targetPackageName
+        }
+
+        val changedClonesBySource = parsedChangedClones.values.groupBy { it.second.targetPackageName }
+        val upsertedGroups = LinkedHashMap<String, InstalledCloneGroup>()
+        val removedGroupPkgs = LinkedHashSet<String>()
+
+        for (sourcePkg in affectedGroupSourcePkgs) {
+            val existingGroup = groupsBySourcePkg[sourcePkg]
+            val sourceCatalogItem = sourcesByPkg[sourcePkg]
+            val liveSourceDetails = if (sourceCatalogItem != null) {
+                loadedChangedByPkg[sourcePkg] ?: extraLoadedByPkg[sourcePkg]
+            } else {
+                null
+            }
+            val sourceMeta = sourceCatalogItem?.toGroupMetadata()
+
+            val updatedExistingClones = existingGroup?.clones.orEmpty()
+                .filter { it.clonePackageName !in removedClonePkgs && it.clonePackageName !in changedClonePkgs }
+                .map { existingClone ->
+                    when {
+                        sourceCatalogItem == null -> existingClone.copy(
+                            currentSourceVersionCode = null,
+                            currentSourceVersionName = null,
+                            syncStatus = CloneVersionSyncStatus.SOURCE_MISSING,
+                            addedPermissions = emptyList(),
+                            addedForegroundServiceTypes = 0,
+                        )
+                        sourcePkg in changedSourcePkgs && liveSourceDetails != null -> {
+                            val fallbackApp = extraLoadedByPkg[existingClone.clonePackageName]
+                            val clonePerms = existingClone.installedPermissions
+                                ?: fallbackApp?.requestedPermissions
+                                ?: emptyList()
+                            val cloneFgs = existingClone.installedForegroundServiceTypes
+                                ?: fallbackApp?.foregroundServiceTypes
+                                ?: 0
+                            val (syncStatus, addedPerms, addedFgs) = evaluateVersionSync(
+                                clonePermissions = clonePerms,
+                                cloneFgsTypes = cloneFgs,
+                                builtForSourceVersionCode = existingClone.builtForSourceVersionCode,
+                                sourceApp = liveSourceDetails,
+                            )
+                            existingClone.copy(
+                                sourceDisplayName = liveSourceDetails.displayName,
+                                currentSourceVersionCode = liveSourceDetails.versionCode,
+                                currentSourceVersionName = liveSourceDetails.versionName,
+                                syncStatus = syncStatus,
+                                addedPermissions = addedPerms,
+                                addedForegroundServiceTypes = addedFgs,
+                                installedPermissions = clonePerms,
+                                installedForegroundServiceTypes = cloneFgs,
+                            )
+                        }
+                        else -> existingClone
+                    }
+                }
+
+            val updatedNewClones = changedClonesBySource[sourcePkg].orEmpty().map { (cloneApp, seed) ->
+                buildInstalledCloneInfo(
+                    installedClone = cloneApp,
+                    seed = seed,
+                    sourceApp = liveSourceDetails,
+                )
+            }
+
+            val combinedClones = updatedExistingClones + updatedNewClones
+            if (combinedClones.isEmpty()) {
+                groupsBySourcePkg.remove(sourcePkg)
+                upsertedGroups.remove(sourcePkg)
+                removedGroupPkgs += sourcePkg
+            } else {
+                val assembled = assembleCloneGroup(
+                    sourcePkg = sourcePkg,
+                    clones = combinedClones,
+                    sourceMeta = sourceMeta,
+                )
+                groupsBySourcePkg[sourcePkg] = assembled
+                upsertedGroups[sourcePkg] = assembled
+            }
+        }
+
+        // Recompute installedCloneCount consistently across all catalog entries without extra IO
+        val occupiedByPrefix = collectOccupiedSlotsByPrefixFromNames(
+            groupsBySourcePkg.values.flatMap { group -> group.clones.map { it.clonePackageName } },
+        )
+        val upsertedSourcesMap = LinkedHashMap(updatedSourcesByPkg)
+        for ((pkg, item) in sourcesByPkg) {
+            val expectedCount = occupiedByPrefix[buildClonePackagePrefix(pkg)]?.size ?: 0
+            if (item.installedCloneCount != expectedCount) {
+                val adjusted = item.copy(installedCloneCount = expectedCount)
+                sourcesByPkg[pkg] = adjusted
+                upsertedSourcesMap[pkg] = adjusted
+            }
+        }
+
+        val nextSnapshot = ManagerWorkspaceSnapshot(
+            signingCertificateSha256 = cached.signingCertificateSha256,
+            cloneGroups = sortCloneGroups(groupsBySourcePkg.values),
+            sourceApps = sortSourceCatalog(sourcesByPkg.values),
+        )
+        val delta = WorkspaceCacheDelta(
+            signingCertificateSha256 = cached.signingCertificateSha256,
+            upsertedSourceApps = upsertedSourcesMap.values.toList(),
+            removedSourcePackages = removedSourcePkgs,
+            upsertedCloneGroups = upsertedGroups.values.toList(),
+            removedCloneGroupPackages = removedGroupPkgs,
+            removedClonePackages = removedClonePkgs,
+        )
+        runCatching { workspaceCache?.applyDelta(delta, nextSnapshot) }
+        return WorkspaceSyncResult(
+            snapshot = nextSnapshot,
+            outcome = WorkspaceSyncOutcomeKind.INCREMENTAL_UPDATED,
+            changedPackageCount = addedOrUpdatedPkgs.size,
+            removedPackageCount = removedPkgs.size,
+        )
+    }
+
+    private fun collectCachedFingerprints(
+        snapshot: ManagerWorkspaceSnapshot,
+    ): Map<String, InstalledPackageFingerprint> {
+        val map = LinkedHashMap<String, InstalledPackageFingerprint>(
+            snapshot.sourceApps.size + snapshot.cloneGroups.sumOf { it.clones.size },
+        )
+        for (source in snapshot.sourceApps) {
+            map[source.packageName] = InstalledPackageFingerprint(
+                packageName = source.packageName,
+                versionCode = source.versionCode,
+                lastUpdateTimeMs = source.lastUpdateTimeMs,
+            )
+        }
+        for (group in snapshot.cloneGroups) {
+            for (clone in group.clones) {
+                map[clone.clonePackageName] = InstalledPackageFingerprint(
+                    packageName = clone.clonePackageName,
+                    versionCode = clone.cloneVersionCode,
+                    lastUpdateTimeMs = clone.lastUpdateTimeMs,
+                )
+            }
+        }
+        return map
+    }
+
     fun listSourceApps(query: String = ""): List<SourceAppCatalogItem> {
         val partitioned = partitionInstalledApps(platformGateway.listInstalledApps())
         return buildSourceAppsCatalog(partitioned, query)
@@ -108,27 +369,39 @@ class CloneOrchestrator(
         }
         if (matchingSources.isEmpty()) return emptyList()
 
-        val occupiedSlotsByPrefix = collectOccupiedSlotsByPrefix(partitioned.cloneApps)
+        val occupiedSlotsByPrefix = collectOccupiedSlotsByPrefixFromNames(
+            partitioned.cloneApps.map { it.packageName },
+        )
 
-        return matchingSources
-            .map { app ->
-                val allApks = app.allApkFiles()
-                val (compatibility, reason) = AbiInspector.inspect(allApks)
+        return sortSourceCatalog(
+            matchingSources.map { app ->
                 val occupiedCount = occupiedSlotsByPrefix[buildClonePackagePrefix(app.packageName)]?.size ?: 0
-                SourceAppCatalogItem(
-                    packageName = app.packageName,
-                    displayName = app.displayName,
-                    versionName = app.versionName,
-                    versionCode = app.versionCode,
-                    abiCompatibility = compatibility,
-                    incompatibilityReason = reason,
-                    splitApkCount = (allApks.size - 1).coerceAtLeast(0),
-                    installedCloneCount = occupiedCount,
-                    lastUpdateTimeMs = app.lastUpdateTimeMs,
-                )
-            }
-            .sortedBy { it.displayName.lowercase() }
+                buildSourceCatalogItem(app, occupiedCount)
+            },
+        )
     }
+
+    private fun buildSourceCatalogItem(
+        app: InstalledSourceApp,
+        installedCloneCount: Int,
+    ): SourceAppCatalogItem {
+        val allApks = app.allApkFiles()
+        val (compatibility, reason) = AbiInspector.inspect(allApks)
+        return SourceAppCatalogItem(
+            packageName = app.packageName,
+            displayName = app.displayName,
+            versionName = app.versionName,
+            versionCode = app.versionCode,
+            abiCompatibility = compatibility,
+            incompatibilityReason = reason,
+            splitApkCount = (allApks.size - 1).coerceAtLeast(0),
+            installedCloneCount = installedCloneCount,
+            lastUpdateTimeMs = app.lastUpdateTimeMs,
+        )
+    }
+
+    private fun sortSourceCatalog(items: Iterable<SourceAppCatalogItem>): List<SourceAppCatalogItem> =
+        items.sortedBy { it.displayName.lowercase() }
 
     fun findOccupiedSlots(sourcePackageName: String): Set<Int> {
         val installedPackageNames = platformGateway.listInstalledApps().map { it.packageName }
@@ -155,29 +428,10 @@ class CloneOrchestrator(
         val cloneInfos = partitioned.cloneApps
             .mapNotNull { installedClone ->
                 val seed = readCloneSeedFromApk(installedClone.baseApkPath) ?: return@mapNotNull null
-                val sourceApp = sourceAppsByPkg[seed.targetPackageName]
-                val (syncStatus, addedPerms, addedFgs) = evaluateVersionSync(installedClone, seed, sourceApp)
-                val resolvedDisplayName = installedClone.displayName.takeIf {
-                    it.isNotBlank() && it != installedClone.packageName
-                } ?: seed.cloneDisplayName
-                InstalledCloneInfo(
-                    sourcePackageName = seed.targetPackageName,
-                    sourceDisplayName = sourceApp?.displayName ?: seed.sourceDisplayName,
-                    clonePackageName = installedClone.packageName,
-                    displayName = resolvedDisplayName,
-                    slotNumber = seed.slotNumber,
-                    remark = seed.customRemark,
-                    seedVersion = seed.seedVersion,
-                    builtForSourceVersionCode = seed.sourceVersionCode,
-                    currentSourceVersionCode = sourceApp?.versionCode,
-                    currentSourceVersionName = sourceApp?.versionName,
-                    virtualDeviceProfile = seed.virtualDeviceProfile,
-                    profileDigest = formatVirtualDeviceProfileDigest(seed.virtualDeviceProfile),
-                    syncStatus = syncStatus,
-                    addedPermissions = addedPerms,
-                    addedForegroundServiceTypes = addedFgs,
-                    cloneVersionCode = installedClone.versionCode,
-                    lastUpdateTimeMs = installedClone.lastUpdateTimeMs,
+                buildInstalledCloneInfo(
+                    installedClone = installedClone,
+                    seed = seed,
+                    sourceApp = sourceAppsByPkg[seed.targetPackageName],
                 )
             }
 
@@ -185,43 +439,118 @@ class CloneOrchestrator(
         val grouped = cloneInfos
             .groupBy { it.sourcePackageName }
             .mapNotNull { (sourcePkg, items) ->
-                val sortedClones = items.sortedBy { it.slotNumber }
-                val sourceApp = sourceAppsByPkg[sourcePkg]
-                val sourceDisplayName = sourceApp?.displayName ?: sortedClones.first().sourceDisplayName
+                val sourceMeta = sourceAppsByPkg[sourcePkg]?.toGroupMetadata()
+                val sourceDisplayName = sourceMeta?.displayName ?: items.first().sourceDisplayName
                 val matchesQuery = normalizedQuery.isEmpty() ||
                     sourceDisplayName.lowercase().contains(normalizedQuery) ||
                     sourcePkg.lowercase().contains(normalizedQuery) ||
-                    sortedClones.any { clone ->
+                    items.any { clone ->
                         clone.displayName.lowercase().contains(normalizedQuery) ||
                             (clone.remark?.lowercase()?.contains(normalizedQuery) == true) ||
                             clone.clonePackageName.lowercase().contains(normalizedQuery)
                     }
                 if (!matchesQuery) return@mapNotNull null
-
-                val pendingUpgradeCount = sortedClones.count { it.syncStatus == CloneVersionSyncStatus.NEEDS_OVERLAY_UPGRADE }
-                val hasVersionUpdate = sortedClones.any {
-                    it.syncStatus == CloneVersionSyncStatus.NEEDS_OVERLAY_UPGRADE ||
-                        it.syncStatus == CloneVersionSyncStatus.AUTO_HOT_SYNCED
-                }
-                InstalledCloneGroup(
-                    sourcePackageName = sourcePkg,
-                    sourceDisplayName = sourceDisplayName,
-                    sourceVersionName = sourceApp?.versionName,
-                    sourceVersionCode = sourceApp?.versionCode,
-                    isSourceInstalled = sourceApp != null,
-                    clones = sortedClones,
-                    needsOverlayUpgrade = pendingUpgradeCount > 0,
-                    hasVersionUpdate = hasVersionUpdate,
-                    pendingUpgradeCount = pendingUpgradeCount,
-                    sourceLastUpdateTimeMs = sourceApp?.lastUpdateTimeMs,
+                assembleCloneGroup(
+                    sourcePkg = sourcePkg,
+                    clones = items,
+                    sourceMeta = sourceMeta,
                 )
             }
 
-        return grouped.sortedWith(
+        return sortCloneGroups(grouped)
+    }
+
+    private data class SourceGroupMetadata(
+        val displayName: String,
+        val versionName: String,
+        val versionCode: Long,
+        val lastUpdateTimeMs: Long,
+    )
+
+    private fun InstalledSourceApp.toGroupMetadata(): SourceGroupMetadata =
+        SourceGroupMetadata(
+            displayName = displayName,
+            versionName = versionName,
+            versionCode = versionCode,
+            lastUpdateTimeMs = lastUpdateTimeMs,
+        )
+
+    private fun SourceAppCatalogItem.toGroupMetadata(): SourceGroupMetadata =
+        SourceGroupMetadata(
+            displayName = displayName,
+            versionName = versionName,
+            versionCode = versionCode,
+            lastUpdateTimeMs = lastUpdateTimeMs,
+        )
+
+    private fun buildInstalledCloneInfo(
+        installedClone: InstalledSourceApp,
+        seed: CloneSeed,
+        sourceApp: InstalledSourceApp?,
+    ): InstalledCloneInfo {
+        val (syncStatus, addedPerms, addedFgs) = evaluateVersionSync(
+            clonePermissions = installedClone.requestedPermissions,
+            cloneFgsTypes = installedClone.foregroundServiceTypes,
+            builtForSourceVersionCode = seed.sourceVersionCode,
+            sourceApp = sourceApp,
+        )
+        val resolvedDisplayName = installedClone.displayName.takeIf {
+            it.isNotBlank() && it != installedClone.packageName
+        } ?: seed.cloneDisplayName
+        return InstalledCloneInfo(
+            sourcePackageName = seed.targetPackageName,
+            sourceDisplayName = sourceApp?.displayName ?: seed.sourceDisplayName,
+            clonePackageName = installedClone.packageName,
+            displayName = resolvedDisplayName,
+            slotNumber = seed.slotNumber,
+            remark = seed.customRemark,
+            seedVersion = seed.seedVersion,
+            builtForSourceVersionCode = seed.sourceVersionCode,
+            currentSourceVersionCode = sourceApp?.versionCode,
+            currentSourceVersionName = sourceApp?.versionName,
+            virtualDeviceProfile = seed.virtualDeviceProfile,
+            profileDigest = formatVirtualDeviceProfileDigest(seed.virtualDeviceProfile),
+            syncStatus = syncStatus,
+            addedPermissions = addedPerms,
+            addedForegroundServiceTypes = addedFgs,
+            cloneVersionCode = installedClone.versionCode,
+            lastUpdateTimeMs = installedClone.lastUpdateTimeMs,
+            installedPermissions = installedClone.requestedPermissions,
+            installedForegroundServiceTypes = installedClone.foregroundServiceTypes,
+        )
+    }
+
+    private fun assembleCloneGroup(
+        sourcePkg: String,
+        clones: List<InstalledCloneInfo>,
+        sourceMeta: SourceGroupMetadata?,
+    ): InstalledCloneGroup {
+        val sortedClones = clones.sortedBy { it.slotNumber }
+        val sourceDisplayName = sourceMeta?.displayName ?: sortedClones.first().sourceDisplayName
+        val pendingUpgradeCount = sortedClones.count { it.syncStatus == CloneVersionSyncStatus.NEEDS_OVERLAY_UPGRADE }
+        val hasVersionUpdate = sortedClones.any {
+            it.syncStatus == CloneVersionSyncStatus.NEEDS_OVERLAY_UPGRADE ||
+                it.syncStatus == CloneVersionSyncStatus.AUTO_HOT_SYNCED
+        }
+        return InstalledCloneGroup(
+            sourcePackageName = sourcePkg,
+            sourceDisplayName = sourceDisplayName,
+            sourceVersionName = sourceMeta?.versionName,
+            sourceVersionCode = sourceMeta?.versionCode,
+            isSourceInstalled = sourceMeta != null,
+            clones = sortedClones,
+            needsOverlayUpgrade = pendingUpgradeCount > 0,
+            hasVersionUpdate = hasVersionUpdate,
+            pendingUpgradeCount = pendingUpgradeCount,
+            sourceLastUpdateTimeMs = sourceMeta?.lastUpdateTimeMs,
+        )
+    }
+
+    private fun sortCloneGroups(groups: Iterable<InstalledCloneGroup>): List<InstalledCloneGroup> =
+        groups.sortedWith(
             compareByDescending<InstalledCloneGroup> { it.needsOverlayUpgrade }
                 .thenBy { it.sourceDisplayName.lowercase() },
         )
-    }
 
     fun launchClone(clonePackageName: String): Boolean {
         require(clonePackageName.startsWith(CLONE_PACKAGE_PREFIX)) {
@@ -1233,13 +1562,12 @@ class CloneOrchestrator(
         )
     }
 
-    private fun collectOccupiedSlotsByPrefix(
-        cloneApps: List<InstalledSourceApp>,
+    private fun collectOccupiedSlotsByPrefixFromNames(
+        clonePackageNames: Iterable<String>,
     ): Map<String, Set<Int>> {
-        if (cloneApps.isEmpty()) return emptyMap()
         val slotsByPrefix = HashMap<String, MutableSet<Int>>()
-        for (clone in cloneApps) {
-            val parsed = parseClonePrefixAndSlot(clone.packageName) ?: continue
+        for (pkg in clonePackageNames) {
+            val parsed = parseClonePrefixAndSlot(pkg) ?: continue
             slotsByPrefix.getOrPut(parsed.first) { linkedSetOf() }.add(parsed.second)
         }
         return slotsByPrefix
@@ -1275,8 +1603,9 @@ class CloneOrchestrator(
     }
 
     private fun evaluateVersionSync(
-        installedClone: InstalledSourceApp,
-        seed: CloneSeed,
+        clonePermissions: List<String>,
+        cloneFgsTypes: Int,
+        builtForSourceVersionCode: Long,
         sourceApp: InstalledSourceApp?,
     ): Triple<CloneVersionSyncStatus, List<String>, Int> {
         if (sourceApp == null) {
@@ -1284,13 +1613,13 @@ class CloneOrchestrator(
         }
         val safeSourceFgs = sourceApp.foregroundServiceTypes and FGS_TYPE_SPECIAL_USE.inv()
         val requiredPermissions = buildMirroredPermissions(sourceApp.requestedPermissions, safeSourceFgs)
-        val existingPermissions = installedClone.requestedPermissions.toSet()
+        val existingPermissions = clonePermissions.toSet()
         val addedPermissions = requiredPermissions.filterNot { it in existingPermissions }
-        val addedFgs = safeSourceFgs and installedClone.foregroundServiceTypes.inv()
+        val addedFgs = safeSourceFgs and cloneFgsTypes.inv()
 
         val status = when {
             addedPermissions.isNotEmpty() || addedFgs != 0 -> CloneVersionSyncStatus.NEEDS_OVERLAY_UPGRADE
-            sourceApp.versionCode > seed.sourceVersionCode -> CloneVersionSyncStatus.AUTO_HOT_SYNCED
+            sourceApp.versionCode > builtForSourceVersionCode -> CloneVersionSyncStatus.AUTO_HOT_SYNCED
             else -> CloneVersionSyncStatus.SYNCED
         }
         return Triple(status, addedPermissions, addedFgs)

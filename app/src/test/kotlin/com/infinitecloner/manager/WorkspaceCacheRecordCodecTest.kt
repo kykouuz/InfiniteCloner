@@ -6,6 +6,7 @@ import com.infinitecloner.core.clone.InstalledCloneGroup
 import com.infinitecloner.core.clone.InstalledCloneInfo
 import com.infinitecloner.core.clone.ManagerWorkspaceSnapshot
 import com.infinitecloner.core.clone.SourceAppCatalogItem
+import com.infinitecloner.core.clone.WorkspaceCacheDelta
 import com.infinitecloner.core.runtime.VirtualDeviceProfile
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -41,6 +42,8 @@ class WorkspaceCacheRecordCodecTest {
             addedForegroundServiceTypes = 0x08,
             cloneVersionCode = 3L,
             lastUpdateTimeMs = 1_760_111_222_333L,
+            installedPermissions = listOf("android.permission.INTERNET"),
+            installedForegroundServiceTypes = 0,
         )
         val clone2 = InstalledCloneInfo(
             sourcePackageName = "mark.via",
@@ -60,6 +63,8 @@ class WorkspaceCacheRecordCodecTest {
             addedForegroundServiceTypes = 0,
             cloneVersionCode = 1L,
             lastUpdateTimeMs = 1_760_111_333_444L,
+            installedPermissions = emptyList(),
+            installedForegroundServiceTypes = 0,
         )
         val missingSourceClone = InstalledCloneInfo(
             sourcePackageName = "com.alpha.removed",
@@ -271,5 +276,82 @@ class WorkspaceCacheRecordCodecTest {
                 valid.copy(cloneInstances = emptyList()),
             )
         }
+
+        // Corrupted installedPermissions JSON or partially populated clone capabilities
+        assertThrows(IllegalArgumentException::class.java) {
+            WorkspaceCacheRecordCodec.decodeSnapshot(
+                valid.copy(
+                    cloneInstances = listOf(
+                        valid.cloneInstances.single().copy(
+                            installedPermissionsJson = "[]",
+                            installedForegroundServiceTypes = null,
+                        ),
+                    ),
+                ),
+            )
+        }
+    }
+
+    @Test
+    fun encodesDeltaRowsPreservingUpdatedSourcesGroupsAndRemovals() {
+        val updatedSource = SourceAppCatalogItem(
+            packageName = "mark.via",
+            displayName = "Via",
+            versionName = "6.9.0",
+            versionCode = 106L,
+            abiCompatibility = AbiCompatibility.COMPATIBLE,
+            installedCloneCount = 1,
+            lastUpdateTimeMs = 1_760_200_000_000L,
+        )
+        val updatedClone = InstalledCloneInfo(
+            sourcePackageName = "mark.via",
+            sourceDisplayName = "Via",
+            clonePackageName = "com.infinitecloner.clone.mark_via_11223344.s1",
+            displayName = "Via #1",
+            slotNumber = 1,
+            remark = null,
+            seedVersion = 1,
+            builtForSourceVersionCode = 100L,
+            currentSourceVersionCode = 106L,
+            currentSourceVersionName = "6.9.0",
+            virtualDeviceProfile = null,
+            profileDigest = "独立设备档案",
+            syncStatus = CloneVersionSyncStatus.AUTO_HOT_SYNCED,
+            cloneVersionCode = 1L,
+            lastUpdateTimeMs = 1_760_111_222_333L,
+            installedPermissions = listOf("android.permission.INTERNET"),
+            installedForegroundServiceTypes = 0,
+        )
+        val updatedGroup = InstalledCloneGroup(
+            sourcePackageName = "mark.via",
+            sourceDisplayName = "Via",
+            sourceVersionName = "6.9.0",
+            sourceVersionCode = 106L,
+            isSourceInstalled = true,
+            clones = listOf(updatedClone),
+            needsOverlayUpgrade = false,
+            hasVersionUpdate = true,
+            pendingUpgradeCount = 0,
+            sourceLastUpdateTimeMs = 1_760_200_000_000L,
+        )
+        val delta = WorkspaceCacheDelta(
+            signingCertificateSha256 = "abcd".repeat(16),
+            upsertedSourceApps = listOf(updatedSource),
+            removedSourcePackages = setOf("com.removed.app"),
+            upsertedCloneGroups = listOf(updatedGroup),
+            removedCloneGroupPackages = setOf("com.removed.group"),
+            removedClonePackages = setOf("com.infinitecloner.clone.removed.s1"),
+        )
+
+        val encoded = WorkspaceCacheRecordCodec.encodeDelta(delta, updatedAtMs = 88_888L)
+        assertEquals(88_888L, encoded.updatedAtMs)
+        assertEquals(listOf("mark.via"), encoded.upsertedSourceApps.map { it.packageName })
+        assertEquals(listOf("mark.via"), encoded.upsertedCloneGroups.map { it.sourcePackageName })
+        assertEquals(1, encoded.upsertedCloneInstances.size)
+        assertEquals("[\"android.permission.INTERNET\"]", encoded.upsertedCloneInstances.single().installedPermissionsJson)
+        assertEquals(0, encoded.upsertedCloneInstances.single().installedForegroundServiceTypes)
+        assertEquals(setOf("com.removed.app"), encoded.removedSourcePackages)
+        assertEquals(setOf("com.removed.group"), encoded.removedCloneGroupPackages)
+        assertEquals(setOf("com.infinitecloner.clone.removed.s1"), encoded.removedClonePackages)
     }
 }

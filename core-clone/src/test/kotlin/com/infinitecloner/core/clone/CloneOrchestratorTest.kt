@@ -2389,6 +2389,322 @@ class CloneOrchestratorTest {
         assertEquals(0, gateway.listInstalledAppsCallCount)
     }
 
+    @Test
+    fun syncWorkspaceIncrementallySkipsDetailReadsUnpackAndCacheWritesWhenFingerprintsMatch() {
+        val sourceApk = createDummyApk("unchanged_via.apk", entries = listOf("classes.dex", "lib/arm64-v8a/liba.so"))
+        val stubFixture = loadStubTemplateFixture()
+        val storageDir = tempFolder.newFolder("sync_unchanged_storage")
+        val cache = FakeWorkspaceSnapshotCache()
+
+        val initialGateway = FakeClonePlatformGateway(
+            apps = listOf(
+                InstalledSourceApp(
+                    packageName = "mark.via",
+                    displayName = "Via",
+                    versionName = "6.8.0",
+                    versionCode = 20251024L,
+                    baseApkPath = sourceApk,
+                    lastUpdateTimeMs = 1_760_100_000_111L,
+                ),
+            ),
+            autoRegisterInstalledClones = true,
+        )
+        val warmSession = CloneOrchestrator(
+            platformGateway = initialGateway,
+            storageDir = storageDir,
+            stubTemplateApkProvider = { stubFixture },
+            workspaceCache = cache,
+        )
+        warmSession.createClone("mark.via", slotNumber = 1)
+        val clonePkg = CloneOrchestrator.buildClonePackageName("mark.via", 1)
+        initialGateway.updateInstalledApp(clonePkg) {
+            it.copy(versionCode = 3L, lastUpdateTimeMs = 1_760_100_555_222L)
+        }
+        val expectedSnapshot = warmSession.loadWorkspaceSnapshot()
+        assertEquals(1, cache.replaceCount)
+
+        // New cold-start orchestrator with identical fingerprints (even with invalid APK paths so any unpack would fail)
+        val unchangedGateway = FakeClonePlatformGateway(
+            apps = listOf(
+                InstalledSourceApp(
+                    packageName = "mark.via",
+                    displayName = "Via",
+                    versionName = "6.8.0",
+                    versionCode = 20251024L,
+                    baseApkPath = File(storageDir, "must_not_read_source.apk").apply { writeText("corrupt") },
+                    lastUpdateTimeMs = 1_760_100_000_111L,
+                ),
+                InstalledSourceApp(
+                    packageName = clonePkg,
+                    displayName = "Via #1",
+                    versionName = "1.0.0",
+                    versionCode = 3L,
+                    baseApkPath = File(storageDir, "must_not_read_clone.apk").apply { writeText("corrupt") },
+                    lastUpdateTimeMs = 1_760_100_555_222L,
+                ),
+            ),
+        )
+        val coldSession = CloneOrchestrator(
+            platformGateway = unchangedGateway,
+            storageDir = storageDir,
+            stubTemplateApkProvider = { stubFixture },
+            workspaceCache = cache,
+        )
+
+        val syncResult = coldSession.syncWorkspaceIncrementally()
+
+        assertEquals(WorkspaceSyncOutcomeKind.UNCHANGED, syncResult.outcome)
+        assertEquals(expectedSnapshot, syncResult.snapshot)
+        assertEquals(0, syncResult.changedPackageCount)
+        assertEquals(0, syncResult.removedPackageCount)
+        assertEquals(1, unchangedGateway.listPackageFingerprintsCallCount)
+        assertEquals(0, unchangedGateway.listInstalledAppsCallCount)
+        assertTrue(unchangedGateway.selectivePackageQueries.isEmpty())
+        assertEquals(1, cache.replaceCount)
+        assertTrue(cache.appliedDeltas.isEmpty())
+    }
+
+    @Test
+    fun syncWorkspaceIncrementallyHandlesExternalInstallUpgradeAndUninstallForSourcesAndClones() {
+        val viaApk = createDummyApk("inc_via.apk", entries = listOf("classes.dex", "lib/arm64-v8a/libvia.so"))
+        val ulearningV1Apk = createDummyApk("inc_ul_v1.apk", entries = listOf("classes.dex", "lib/arm64-v8a/libul.so"))
+        val ulearningV2Apk = createDummyApk("inc_ul_v2.apk", entries = listOf("classes.dex", "lib/arm64-v8a/libul2.so"))
+        val newThirdPartyApk = createDummyApk("inc_new32.apk", entries = listOf("classes.dex", "lib/armeabi-v7a/libold.so"))
+        val stubFixture = loadStubTemplateFixture()
+        val storageDir = tempFolder.newFolder("sync_inc_storage")
+        val cache = FakeWorkspaceSnapshotCache()
+
+        val gateway = FakeClonePlatformGateway(
+            apps = listOf(
+                InstalledSourceApp(
+                    packageName = "mark.via",
+                    displayName = "Via",
+                    versionName = "6.8.0",
+                    versionCode = 100L,
+                    baseApkPath = viaApk,
+                    requestedPermissions = listOf("android.permission.INTERNET"),
+                    lastUpdateTimeMs = 1_000L,
+                ),
+                InstalledSourceApp(
+                    packageName = "cn.ulearning.yxy",
+                    displayName = "优学院",
+                    versionName = "1.9.85",
+                    versionCode = 100L,
+                    baseApkPath = ulearningV1Apk,
+                    requestedPermissions = listOf("android.permission.INTERNET"),
+                    lastUpdateTimeMs = 2_000L,
+                ),
+            ),
+            autoRegisterInstalledClones = true,
+        )
+        val session = CloneOrchestrator(
+            platformGateway = gateway,
+            storageDir = storageDir,
+            stubTemplateApkProvider = { stubFixture },
+            workspaceCache = cache,
+        )
+        // Cache miss triggers FULL_REBUILT once
+        val initialSync = session.syncWorkspaceIncrementally()
+        assertEquals(WorkspaceSyncOutcomeKind.FULL_REBUILT, initialSync.outcome)
+        assertEquals(1, cache.replaceCount)
+
+        // Create clones for BOTH Via and Ulearning and persist live snapshot
+        session.createClone("mark.via", slotNumber = 1)
+        session.createClone("cn.ulearning.yxy", slotNumber = 1)
+        val viaClonePkg = CloneOrchestrator.buildClonePackageName("mark.via", 1)
+        val ulClonePkg = CloneOrchestrator.buildClonePackageName("cn.ulearning.yxy", 1)
+        gateway.updateInstalledApp(viaClonePkg) { it.copy(versionCode = 1L, lastUpdateTimeMs = 3_000L) }
+        gateway.updateInstalledApp(ulClonePkg) { it.copy(versionCode = 1L, lastUpdateTimeMs = 4_000L) }
+        session.loadWorkspaceSnapshot()
+        assertEquals(2, cache.replaceCount)
+
+        // Corrupt unchanged Via APK + clone APKs on disk to prove incremental sync NEVER unpacks unchanged APKs
+        val corruptApk = File(storageDir, "must_not_unpack.apk").apply { writeText("not-a-zip") }
+        gateway.updateInstalledApp("mark.via") { it.copy(baseApkPath = corruptApk) }
+        gateway.updateInstalledApp(viaClonePkg) { it.copy(baseApkPath = corruptApk) }
+        gateway.updateInstalledApp(ulClonePkg) { it.copy(baseApkPath = corruptApk) }
+
+        gateway.listInstalledAppsCallCount = 0
+        gateway.selectivePackageQueries.clear()
+        cache.appliedDeltas.clear()
+
+        // 1. External install of a new 32-bit-only source app + external upgrade of Ulearning adding CAMERA & mic FGS
+        gateway.installedApps += InstalledSourceApp(
+            packageName = "com.external.legacy32",
+            displayName = "旧版应用",
+            versionName = "1.0.0",
+            versionCode = 10L,
+            baseApkPath = newThirdPartyApk,
+            lastUpdateTimeMs = 5_000L,
+        )
+        gateway.updateInstalledApp("cn.ulearning.yxy") {
+            it.copy(
+                versionName = "2.0.0",
+                versionCode = 200L,
+                baseApkPath = ulearningV2Apk,
+                requestedPermissions = listOf("android.permission.INTERNET", "android.permission.CAMERA"),
+                foregroundServiceTypes = 0x00000080,
+                lastUpdateTimeMs = 6_000L,
+            )
+        }
+
+        val afterInstallAndUpgrade = session.syncWorkspaceIncrementally()
+        assertEquals(WorkspaceSyncOutcomeKind.INCREMENTAL_UPDATED, afterInstallAndUpgrade.outcome)
+        assertEquals(0, gateway.listInstalledAppsCallCount)
+        assertEquals(
+            listOf(setOf("com.external.legacy32", "cn.ulearning.yxy")),
+            gateway.selectivePackageQueries,
+        )
+        assertEquals(2, cache.replaceCount)
+        assertEquals(1, cache.appliedDeltas.size)
+
+        val delta1 = cache.appliedDeltas.single()
+        assertEquals(setOf("com.external.legacy32", "cn.ulearning.yxy"), delta1.upsertedSourceApps.map { it.packageName }.toSet())
+        assertTrue(delta1.removedSourcePackages.isEmpty())
+        assertEquals(setOf("cn.ulearning.yxy"), delta1.upsertedCloneGroups.map { it.sourcePackageName }.toSet())
+
+        val legacyItem = afterInstallAndUpgrade.snapshot.sourceApps.single { it.packageName == "com.external.legacy32" }
+        assertEquals(AbiCompatibility.INCOMPATIBLE_32BIT_ONLY, legacyItem.abiCompatibility)
+        assertEquals(false, legacyItem.canCreateClone)
+
+        val ulGroup = afterInstallAndUpgrade.snapshot.cloneGroups.single { it.sourcePackageName == "cn.ulearning.yxy" }
+        assertEquals("2.0.0", ulGroup.sourceVersionName)
+        assertEquals(200L, ulGroup.sourceVersionCode)
+        assertTrue(ulGroup.needsOverlayUpgrade)
+        assertEquals(1, ulGroup.pendingUpgradeCount)
+        assertEquals(CloneVersionSyncStatus.NEEDS_OVERLAY_UPGRADE, ulGroup.clones.single().syncStatus)
+        assertTrue("android.permission.CAMERA" in ulGroup.clones.single().addedPermissions)
+
+        // 2. External uninstall of third-party source app + external uninstall of Via's clone (zero detail/APK reads)
+        gateway.selectivePackageQueries.clear()
+        cache.appliedDeltas.clear()
+        gateway.removeInstalledApp("com.external.legacy32")
+        gateway.removeInstalledApp(viaClonePkg)
+
+        val afterUninstall = session.syncWorkspaceIncrementally()
+        assertEquals(WorkspaceSyncOutcomeKind.INCREMENTAL_UPDATED, afterUninstall.outcome)
+        assertEquals(0, gateway.listInstalledAppsCallCount)
+        assertTrue(gateway.selectivePackageQueries.isEmpty())
+        assertTrue(afterUninstall.snapshot.sourceApps.none { it.packageName == "com.external.legacy32" })
+        assertEquals(0, afterUninstall.snapshot.sourceApps.single { it.packageName == "mark.via" }.installedCloneCount)
+        assertTrue(afterUninstall.snapshot.cloneGroups.none { it.sourcePackageName == "mark.via" })
+
+        val delta2 = cache.appliedDeltas.single()
+        assertEquals(setOf("com.external.legacy32"), delta2.removedSourcePackages)
+        assertEquals(setOf("mark.via"), delta2.upsertedSourceApps.map { it.packageName }.toSet())
+        assertEquals(setOf("mark.via"), delta2.removedCloneGroupPackages)
+        assertEquals(setOf(viaClonePkg), delta2.removedClonePackages)
+
+        // 3. External uninstall of Ulearning source app while its clone stays installed -> SOURCE_MISSING, then reinstall -> NEEDS_OVERLAY_UPGRADE
+        gateway.selectivePackageQueries.clear()
+        cache.appliedDeltas.clear()
+        gateway.removeInstalledApp("cn.ulearning.yxy")
+
+        val afterSourceMissing = session.syncWorkspaceIncrementally()
+        assertEquals(WorkspaceSyncOutcomeKind.INCREMENTAL_UPDATED, afterSourceMissing.outcome)
+        assertTrue(gateway.selectivePackageQueries.isEmpty())
+        val missingGroup = afterSourceMissing.snapshot.cloneGroups.single { it.sourcePackageName == "cn.ulearning.yxy" }
+        assertEquals(false, missingGroup.isSourceInstalled)
+        assertEquals(false, missingGroup.needsOverlayUpgrade)
+        assertEquals(CloneVersionSyncStatus.SOURCE_MISSING, missingGroup.clones.single().syncStatus)
+
+        // Reinstall Ulearning externally -> automatically restored to NEEDS_OVERLAY_UPGRADE
+        gateway.installedApps += InstalledSourceApp(
+            packageName = "cn.ulearning.yxy",
+            displayName = "优学院",
+            versionName = "2.0.0",
+            versionCode = 200L,
+            baseApkPath = ulearningV2Apk,
+            requestedPermissions = listOf("android.permission.INTERNET", "android.permission.CAMERA"),
+            foregroundServiceTypes = 0x00000080,
+            lastUpdateTimeMs = 7_000L,
+        )
+        val afterReinstall = session.syncWorkspaceIncrementally()
+        assertEquals(WorkspaceSyncOutcomeKind.INCREMENTAL_UPDATED, afterReinstall.outcome)
+        val restoredGroup = afterReinstall.snapshot.cloneGroups.single { it.sourcePackageName == "cn.ulearning.yxy" }
+        assertEquals(true, restoredGroup.isSourceInstalled)
+        assertEquals(true, restoredGroup.needsOverlayUpgrade)
+        assertEquals(CloneVersionSyncStatus.NEEDS_OVERLAY_UPGRADE, restoredGroup.clones.single().syncStatus)
+        assertEquals(1, afterReinstall.snapshot.sourceApps.single { it.packageName == "cn.ulearning.yxy" }.installedCloneCount)
+    }
+
+    @Test
+    fun syncWorkspaceIncrementallyHandlesExternalCloneInstallUpgradeAndAutoHotSyncedMinorSourceUpdate() {
+        val viaV1Apk = createDummyApk("clone_inc_via1.apk", entries = listOf("classes.dex", "lib/arm64-v8a/libvia.so"))
+        val viaV2Apk = createDummyApk("clone_inc_via2.apk", entries = listOf("classes.dex", "lib/arm64-v8a/libvia2.so"))
+        val stubFixture = loadStubTemplateFixture()
+        val storageDir = tempFolder.newFolder("sync_clone_inc_storage")
+        val cache = FakeWorkspaceSnapshotCache()
+
+        val gateway = FakeClonePlatformGateway(
+            apps = listOf(
+                InstalledSourceApp(
+                    packageName = "mark.via",
+                    displayName = "Via",
+                    versionName = "6.8.0",
+                    versionCode = 100L,
+                    baseApkPath = viaV1Apk,
+                    requestedPermissions = listOf("android.permission.INTERNET"),
+                    lastUpdateTimeMs = 1_000L,
+                ),
+            ),
+            autoRegisterInstalledClones = true,
+        )
+        val helperOrchestrator = CloneOrchestrator(
+            platformGateway = gateway,
+            storageDir = tempFolder.newFolder("sync_clone_helper"),
+            stubTemplateApkProvider = { stubFixture },
+        )
+        val clone1Pkg = CloneOrchestrator.buildClonePackageName("mark.via", 1)
+        val builtClone1 = helperOrchestrator.createClone("mark.via", slotNumber = 1, remark = "主号")
+
+        // Remove clone1 before warm snapshot so warm cache starts with 0 clones
+        gateway.removeInstalledApp(clone1Pkg)
+        val orchestrator = CloneOrchestrator(
+            platformGateway = gateway,
+            storageDir = storageDir,
+            stubTemplateApkProvider = { stubFixture },
+            workspaceCache = cache,
+        )
+        orchestrator.loadWorkspaceSnapshot()
+
+        // Make Via's APK unreadable for ZipFile so any unexpected ABI inspection of unchanged source would fail
+        val corruptApk = File(storageDir, "unchanged_via_corrupt.apk").apply { writeText("corrupt") }
+        gateway.updateInstalledApp("mark.via") { it.copy(baseApkPath = corruptApk) }
+        gateway.registerInstalledApk(builtClone1.apkFile, clone1Pkg)
+        gateway.updateInstalledApp(clone1Pkg) { it.copy(versionCode = 2L, lastUpdateTimeMs = 2_500L) }
+        gateway.selectivePackageQueries.clear()
+        cache.appliedDeltas.clear()
+
+        // 1. External clone install detected -> reads new clone APK seed + its source details (no ABI unpack of Via)
+        val afterCloneAdded = orchestrator.syncWorkspaceIncrementally()
+        assertEquals(WorkspaceSyncOutcomeKind.INCREMENTAL_UPDATED, afterCloneAdded.outcome)
+        assertEquals(listOf(setOf(clone1Pkg), setOf("mark.via")), gateway.selectivePackageQueries)
+        assertEquals(1, afterCloneAdded.snapshot.sourceApps.single { it.packageName == "mark.via" }.installedCloneCount)
+        val cloneGroup = afterCloneAdded.snapshot.cloneGroups.single()
+        assertEquals(CloneVersionSyncStatus.SYNCED, cloneGroup.clones.single().syncStatus)
+        assertEquals("主号", cloneGroup.clones.single().displayName)
+
+        // 2. Minor source upgrade without new permissions -> AUTO_HOT_SYNCED
+        gateway.selectivePackageQueries.clear()
+        gateway.updateInstalledApp("mark.via") {
+            it.copy(
+                versionName = "6.8.1",
+                versionCode = 101L,
+                baseApkPath = viaV2Apk,
+                lastUpdateTimeMs = 3_000L,
+            )
+        }
+        val afterMinorUpgrade = orchestrator.syncWorkspaceIncrementally()
+        assertEquals(WorkspaceSyncOutcomeKind.INCREMENTAL_UPDATED, afterMinorUpgrade.outcome)
+        assertEquals(listOf(setOf("mark.via")), gateway.selectivePackageQueries)
+        val hotGroup = afterMinorUpgrade.snapshot.cloneGroups.single()
+        assertEquals("6.8.1", hotGroup.sourceVersionName)
+        assertEquals(false, hotGroup.needsOverlayUpgrade)
+        assertEquals(true, hotGroup.hasVersionUpdate)
+        assertEquals(CloneVersionSyncStatus.AUTO_HOT_SYNCED, hotGroup.clones.single().syncStatus)
+    }
+
     private fun readLauncherIconPngFromApk(apkFile: File): ByteArray {
         ZipFile(apkFile).use { zip ->
             val iconEntry = zip.entries().toList().single { it.name.startsWith("res/") && it.name.endsWith(".png") }
@@ -2412,11 +2728,30 @@ class CloneOrchestratorTest {
         val keepAliveSettingsPackages = mutableListOf<String>()
         var openSettingsCallCount: Int = 0
         var listInstalledAppsCallCount: Int = 0
+        var listPackageFingerprintsCallCount: Int = 0
+        val selectivePackageQueries = mutableListOf<Set<String>>()
         val packageCheckQueries = mutableListOf<String>()
 
         override fun listInstalledApps(): List<InstalledSourceApp> {
             listInstalledAppsCallCount++
             return installedApps.toList()
+        }
+
+        override fun listPackageFingerprints(): List<InstalledPackageFingerprint> {
+            listPackageFingerprintsCallCount++
+            return installedApps.map {
+                InstalledPackageFingerprint(
+                    packageName = it.packageName,
+                    versionCode = it.versionCode,
+                    lastUpdateTimeMs = it.lastUpdateTimeMs,
+                )
+            }
+        }
+
+        override fun loadInstalledAppsByPackageNames(packageNames: Set<String>): List<InstalledSourceApp> {
+            selectivePackageQueries += packageNames.toSet()
+            if (packageNames.isEmpty()) return emptyList()
+            return installedApps.filter { it.packageName in packageNames }
         }
 
         override fun isPackageInstalled(packageName: String): Boolean {
@@ -2566,6 +2901,7 @@ class CloneOrchestratorTest {
         var stored: ManagerWorkspaceSnapshot? = null
         var replaceCount: Int = 0
         var clearCount: Int = 0
+        val appliedDeltas = mutableListOf<WorkspaceCacheDelta>()
         var throwOnRead: Boolean = false
         var throwOnWrite: Boolean = false
 
@@ -2578,6 +2914,12 @@ class CloneOrchestratorTest {
             if (throwOnWrite) error("simulated db write error")
             replaceCount++
             stored = snapshot
+        }
+
+        override fun applyDelta(delta: WorkspaceCacheDelta, fallbackSnapshot: ManagerWorkspaceSnapshot) {
+            if (throwOnWrite) error("simulated db delta write error")
+            appliedDeltas += delta
+            stored = fallbackSnapshot
         }
 
         override fun clear() {

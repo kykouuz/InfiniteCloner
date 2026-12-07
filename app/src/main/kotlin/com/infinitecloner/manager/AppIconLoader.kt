@@ -257,17 +257,19 @@ internal class AndroidAppIconLoader(
 
     fun revision(): Long = coordinator.revision()
 
-    fun observePackageChanges(onInvalidated: () -> Unit) {
+    fun observePackageChanges(onInvalidated: (action: String?, packageName: String?) -> Unit) {
         if (packageChangeReceiver != null || isShutDown) return
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
+                val action = intent?.action
+                val pkg = intent?.data?.schemeSpecificPart
                 val invalidated = PackageIconInvalidator.onPackageBroadcast(
-                    action = intent?.action,
-                    packageName = intent?.data?.schemeSpecificPart,
+                    action = action,
+                    packageName = pkg,
                     invalidate = ::invalidatePackage,
                 )
                 if (invalidated && !isShutDown) {
-                    onInvalidated()
+                    onInvalidated(action, pkg)
                 }
             }
         }

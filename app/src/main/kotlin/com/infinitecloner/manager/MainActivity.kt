@@ -21,6 +21,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
+import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
 import com.infinitecloner.core.clone.BatchCloneProgress
 import com.infinitecloner.core.clone.BatchCloneRequest
 import com.infinitecloner.core.clone.BatchCloneStage
@@ -36,11 +37,14 @@ import com.infinitecloner.core.clone.InstalledCloneInfo
 import com.infinitecloner.core.clone.ManagerWorkspaceSnapshot
 import com.infinitecloner.core.clone.ShizukuStatus
 import com.infinitecloner.core.clone.SourceAppCatalogItem
+import com.infinitecloner.core.clone.WorkspaceSyncOutcomeKind
+import com.infinitecloner.core.clone.WorkspaceSyncResult
 import com.infinitecloner.manager.shizuku.ShizukuApkInstaller
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
@@ -70,6 +74,8 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
     private lateinit var tvBatchProgressDetail: TextView
     private lateinit var tvStatusBar: TextView
     private lateinit var etSearch: EditText
+    private lateinit var swipeRefreshClones: SwipeRefreshLayout
+    private lateinit var swipeRefreshSources: SwipeRefreshLayout
     private lateinit var layoutEmptyClones: LinearLayout
     private lateinit var rvCloneGroups: RecyclerView
     private lateinit var rvSourceApps: RecyclerView
@@ -86,9 +92,12 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
     private var busyOperationLabel: String? = null
     private var busySourcePackageName: String? = null
     private var isOpeningDialog: Boolean = false
+    private var isManualRefreshing: Boolean = false
+    private var isActivityResumed: Boolean = false
     private var hasCompletedInitialLoad: Boolean = false
     private var hasPausedAfterInitialLoad: Boolean = false
     private var loadStateJob: Job? = null
+    private var foregroundBroadcastSyncJob: Job? = null
 
     private val binderReceivedListener = Shizuku.OnBinderReceivedListener {
         runOnUiThread { if (!isDestroyed) updateShizukuStatusUi() }
@@ -125,10 +134,8 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
         )
         workspaceCoordinator = WorkspaceSessionCoordinator.forOrchestrator(orchestrator)
         iconLoader = AndroidAppIconLoader(this)
-        iconLoader.observePackageChanges {
-            if (!isFinishing && !isDestroyed && hasCompletedInitialLoad) {
-                applyCurrentTabFilter()
-            }
+        iconLoader.observePackageChanges { action, packageName ->
+            onDevicePackageBroadcast(action, packageName)
         }
 
         tvHeaderSummary = findViewById(R.id.tvHeaderSummary)
@@ -143,9 +150,13 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
         tvBatchProgressDetail = findViewById(R.id.tvBatchProgressDetail)
         tvStatusBar = findViewById(R.id.tvStatusBar)
         etSearch = findViewById(R.id.etSearch)
+        swipeRefreshClones = findViewById(R.id.swipeRefreshClones)
+        swipeRefreshSources = findViewById(R.id.swipeRefreshSources)
         layoutEmptyClones = findViewById(R.id.layoutEmptyClones)
         rvCloneGroups = findViewById(R.id.rvCloneGroups)
         rvSourceApps = findViewById(R.id.rvSourceApps)
+
+        configureSwipeRefreshLayouts()
 
         btnAuthorizeShizuku.setOnClickListener {
             shizukuInstaller.requestPermission(SHIZUKU_PERMISSION_REQUEST_CODE)
@@ -206,7 +217,7 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
 
         updateShizukuStatusUi()
         renderTabChrome()
-        loadWorkspaceState(preferCache = true)
+        loadInitialWorkspaceState()
     }
 
     override fun onStart() {
@@ -219,17 +230,29 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
 
     override fun onResume() {
         super.onResume()
+        isActivityResumed = true
         SystemInstallResultReceiver.setForegroundActivity(this)
         AppForegroundTracker.onActivityResumed(this)
         SystemInstallResultReceiver.dispatchDeferredConfirmIfAny(this)
         updateShizukuStatusUi()
-        if (hasCompletedInitialLoad && hasPausedAfterInitialLoad && busyOperationLabel == null) {
+        if (hasCompletedInitialLoad && hasPausedAfterInitialLoad && busyOperationLabel == null && !isManualRefreshing) {
             hasPausedAfterInitialLoad = false
-            loadWorkspaceState(preferCache = false, silentStatus = true)
+            if (workspaceCoordinator.shouldSyncOnForegroundReturn()) {
+                if (loadStateJob?.isActive != true || workspaceCoordinator.hasPendingPackageChanges()) {
+                    syncWorkspaceIncrementallyOnBackground("Foreground return")
+                }
+            } else {
+                Log.i(
+                    TAG,
+                    "Foreground return skipped sync: within ${WorkspaceSessionCoordinator.DEFAULT_FOREGROUND_THROTTLE_MS}ms throttle and no package change broadcast",
+                )
+            }
         }
     }
 
     override fun onPause() {
+        isActivityResumed = false
+        foregroundBroadcastSyncJob?.cancel()
         if (busyOperationLabel == null) {
             hasPausedAfterInitialLoad = true
         }
@@ -243,6 +266,7 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
     }
 
     override fun onDestroy() {
+        foregroundBroadcastSyncJob?.cancel()
         loadStateJob?.cancel()
         iconLoader.shutdown()
         AppForegroundTracker.onActivityDestroyed(this)
@@ -312,52 +336,233 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
         }
     }
 
+    private fun configureSwipeRefreshLayouts() {
+        swipeRefreshClones.setColorSchemeColors(0xFF1D4ED8.toInt())
+        swipeRefreshSources.setColorSchemeColors(0xFF1D4ED8.toInt())
+        swipeRefreshClones.setOnChildScrollUpCallback { _, _ ->
+            rvCloneGroups.visibility == View.VISIBLE && rvCloneGroups.canScrollVertically(-1)
+        }
+        swipeRefreshClones.setOnRefreshListener { startManualFullRefresh() }
+        swipeRefreshSources.setOnRefreshListener { startManualFullRefresh() }
+        updateSwipeRefreshState()
+    }
+
+    private fun updateSwipeRefreshState() {
+        val enabled = busyOperationLabel == null
+        swipeRefreshClones.isEnabled = enabled
+        swipeRefreshSources.isEnabled = enabled
+        if (!enabled) {
+            swipeRefreshClones.isRefreshing = false
+            swipeRefreshSources.isRefreshing = false
+        } else {
+            swipeRefreshClones.isRefreshing = isManualRefreshing && activeTab == HomeTab.INSTALLED_CLONES
+            swipeRefreshSources.isRefreshing = isManualRefreshing && activeTab == HomeTab.CREATE_CLONES
+        }
+    }
+
+    private fun onDevicePackageBroadcast(action: String?, packageName: String?) {
+        val markedDirty = workspaceCoordinator.onPackageChangedBroadcast(action, packageName)
+        if (isFinishing || isDestroyed || !hasCompletedInitialLoad) return
+        applyCurrentTabFilter()
+        if (markedDirty &&
+            isActivityResumed &&
+            busyOperationLabel == null &&
+            !isManualRefreshing &&
+            !isOpeningDialog
+        ) {
+            scheduleForegroundBroadcastSync()
+        }
+    }
+
+    private fun scheduleForegroundBroadcastSync() {
+        foregroundBroadcastSyncJob?.cancel()
+        foregroundBroadcastSyncJob = lifecycleScope.launch {
+            delay(FOREGROUND_BROADCAST_DEBOUNCE_MS)
+            if (isFinishing || isDestroyed || !isActivityResumed || busyOperationLabel != null || isManualRefreshing) {
+                return@launch
+            }
+            syncWorkspaceIncrementallyOnBackground("Foreground package broadcast")
+        }
+    }
+
+    private fun loadInitialWorkspaceState() {
+        loadStateJob?.cancel()
+        loadStateJob = lifecycleScope.launch {
+            val startMs = SystemClock.elapsedRealtime()
+            val result = withContext(Dispatchers.IO) {
+                workspaceCoordinator.loadInitial {
+                    Log.i(TAG, "SQLite workspace cache miss/empty; running full package scan")
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed && busyOperationLabel == null) {
+                            tvStatusBar.text = "正在扫描已装分身实例与第三方源应用…"
+                        }
+                    }
+                }
+            }
+            if (isFinishing || isDestroyed) return@launch
+            val elapsedMs = SystemClock.elapsedRealtime() - startMs
+            val sourceDesc = if (result.fromCache) {
+                "Cold start rendered from SQLite workspace cache"
+            } else {
+                "Full workspace scan completed and cached to SQLite"
+            }
+            Log.i(
+                TAG,
+                "$sourceDesc in ${elapsedMs}ms " +
+                    "(${result.snapshot.cloneGroups.size} clone groups, ${result.snapshot.sourceApps.size} source apps)",
+            )
+            applyLoadedSnapshot(result.snapshot)
+
+            if (result.fromCache) {
+                val syncStartMs = SystemClock.elapsedRealtime()
+                val syncResult = try {
+                    withContext(Dispatchers.IO) {
+                        workspaceCoordinator.syncAfterColdStartOrForeground()
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (err: Throwable) {
+                    Log.w(TAG, "Cold-start background diff failed", err)
+                    return@launch
+                }
+                if (isFinishing || isDestroyed) return@launch
+                applyIncrementalSyncResult(
+                    trigger = "Cold-start background",
+                    syncResult = syncResult,
+                    elapsedMs = SystemClock.elapsedRealtime() - syncStartMs,
+                )
+            }
+        }
+    }
+
+    private fun syncWorkspaceIncrementallyOnBackground(trigger: String) {
+        foregroundBroadcastSyncJob?.cancel()
+        loadStateJob?.cancel()
+        loadStateJob = lifecycleScope.launch {
+            val startMs = SystemClock.elapsedRealtime()
+            val syncResult = try {
+                withContext(Dispatchers.IO) {
+                    workspaceCoordinator.syncAfterColdStartOrForeground()
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Throwable) {
+                Log.w(TAG, "$trigger incremental sync failed", err)
+                return@launch
+            }
+            if (isFinishing || isDestroyed) return@launch
+            applyIncrementalSyncResult(
+                trigger = trigger,
+                syncResult = syncResult,
+                elapsedMs = SystemClock.elapsedRealtime() - startMs,
+            )
+        }
+    }
+
+    private fun applyIncrementalSyncResult(
+        trigger: String,
+        syncResult: WorkspaceSyncResult,
+        elapsedMs: Long,
+    ) {
+        when (syncResult.outcome) {
+            WorkspaceSyncOutcomeKind.UNCHANGED -> {
+                Log.i(
+                    TAG,
+                    "$trigger fingerprint diff completed in ${elapsedMs}ms: no changes (skipped APK unpack & SQLite write)",
+                )
+            }
+            WorkspaceSyncOutcomeKind.INCREMENTAL_UPDATED -> {
+                Log.i(
+                    TAG,
+                    "$trigger incremental sync applied ${syncResult.changedPackageCount} changed / " +
+                        "${syncResult.removedPackageCount} removed packages in ${elapsedMs}ms",
+                )
+                recentOperationBanner = null
+                applyLoadedSnapshot(syncResult.snapshot)
+            }
+            WorkspaceSyncOutcomeKind.FULL_REBUILT -> {
+                Log.i(
+                    TAG,
+                    "$trigger rebuilt SQLite workspace cache in ${elapsedMs}ms " +
+                        "(${syncResult.snapshot.cloneGroups.size} clone groups, ${syncResult.snapshot.sourceApps.size} source apps)",
+                )
+                recentOperationBanner = null
+                applyLoadedSnapshot(syncResult.snapshot)
+            }
+        }
+    }
+
+    private fun startManualFullRefresh() {
+        if (busyOperationLabel != null || isOpeningDialog || isManualRefreshing) {
+            updateSwipeRefreshState()
+            return
+        }
+        isManualRefreshing = true
+        updateSwipeRefreshState()
+        foregroundBroadcastSyncJob?.cancel()
+        loadStateJob?.cancel()
+        if (busyOperationLabel == null) {
+            tvStatusBar.text = "正在执行全量实机校对并重建本地缓存…"
+        }
+        loadStateJob = lifecycleScope.launch {
+            val startMs = SystemClock.elapsedRealtime()
+            try {
+                val snapshot = withContext(Dispatchers.IO) {
+                    workspaceCoordinator.forceFullRefresh()
+                }
+                if (isFinishing || isDestroyed) return@launch
+                val elapsedMs = SystemClock.elapsedRealtime() - startMs
+                val totalClones = snapshot.cloneGroups.sumOf { it.clones.size }
+                val summary = "已完成全量校对并重建缓存：${snapshot.cloneGroups.size} 组分身（共 $totalClones 个）、${snapshot.sourceApps.size} 个源应用"
+                Log.i(
+                    TAG,
+                    "Manual pull-to-refresh rebuilt SQLite workspace cache in ${elapsedMs}ms " +
+                        "(${snapshot.cloneGroups.size} clone groups, ${snapshot.sourceApps.size} source apps)",
+                )
+                isManualRefreshing = false
+                updateSwipeRefreshState()
+                applyLoadedSnapshot(snapshot, statusBannerOverride = summary)
+                Toast.makeText(this@MainActivity, summary, Toast.LENGTH_SHORT).show()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Throwable) {
+                if (isFinishing || isDestroyed) return@launch
+                val message = "全量刷新失败：${err.message ?: err.javaClass.simpleName}"
+                Log.w(TAG, "Manual pull-to-refresh failed", err)
+                tvStatusBar.text = message
+                Toast.makeText(this@MainActivity, message, Toast.LENGTH_SHORT).show()
+            } finally {
+                if (!isFinishing && !isDestroyed) {
+                    isManualRefreshing = false
+                    updateSwipeRefreshState()
+                }
+            }
+        }
+    }
+
     private fun loadWorkspaceState(
         preferCache: Boolean = false,
         silentStatus: Boolean = false,
         statusBannerOverride: String? = null,
     ) {
+        if (preferCache) {
+            loadInitialWorkspaceState()
+            return
+        }
         if (statusBannerOverride != null) {
             recentOperationBanner = statusBannerOverride
         }
-        if (!preferCache && !silentStatus && busyOperationLabel == null) {
+        if (!silentStatus && busyOperationLabel == null) {
             tvStatusBar.text = "正在扫描已装分身实例与第三方源应用…"
         }
+        foregroundBroadcastSyncJob?.cancel()
         loadStateJob?.cancel()
         loadStateJob = lifecycleScope.launch {
-            val startMs = SystemClock.elapsedRealtime()
-            val result = withContext(Dispatchers.IO) {
-                if (preferCache) {
-                    workspaceCoordinator.loadInitial {
-                        Log.i(TAG, "SQLite workspace cache miss/empty; running full package scan")
-                        runOnUiThread {
-                            if (!isFinishing && !isDestroyed && busyOperationLabel == null) {
-                                tvStatusBar.text = "正在扫描已装分身实例与第三方源应用…"
-                            }
-                        }
-                    }
-                } else {
-                    WorkspaceLoadResult(
-                        snapshot = orchestrator.loadWorkspaceSnapshot(),
-                        fromCache = false,
-                    )
-                }
+            val snapshot = withContext(Dispatchers.IO) {
+                workspaceCoordinator.forceFullRefresh()
             }
             if (isFinishing || isDestroyed) return@launch
-            if (preferCache) {
-                val elapsedMs = SystemClock.elapsedRealtime() - startMs
-                val sourceDesc = if (result.fromCache) {
-                    "Cold start rendered from SQLite workspace cache"
-                } else {
-                    "Full workspace scan completed and cached to SQLite"
-                }
-                Log.i(
-                    TAG,
-                    "$sourceDesc in ${elapsedMs}ms " +
-                        "(${result.snapshot.cloneGroups.size} clone groups, ${result.snapshot.sourceApps.size} source apps)",
-                )
-            }
-            applyLoadedSnapshot(result.snapshot)
+            applyLoadedSnapshot(snapshot)
         }
     }
 
@@ -403,7 +608,8 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
         val isBusy = busyOperationLabel != null
 
         if (activeTab == HomeTab.INSTALLED_CLONES) {
-            rvSourceApps.visibility = View.GONE
+            swipeRefreshSources.visibility = View.GONE
+            swipeRefreshClones.visibility = View.VISIBLE
             val filteredGroups = if (trimmed.isEmpty()) {
                 allCloneGroups
             } else {
@@ -437,6 +643,8 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
                 }
             }
         } else {
+            swipeRefreshClones.visibility = View.GONE
+            swipeRefreshSources.visibility = View.VISIBLE
             layoutEmptyClones.visibility = View.GONE
             rvCloneGroups.visibility = View.GONE
             rvSourceApps.visibility = View.VISIBLE
@@ -466,6 +674,7 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
                 }
             }
         }
+        updateSwipeRefreshState()
     }
 
     override fun onAddClone(group: InstalledCloneGroup) {
@@ -609,7 +818,7 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
         prepareOnIo: () -> T,
         onReady: (T) -> Unit,
     ) {
-        if (busyOperationLabel != null || isOpeningDialog) return
+        if (busyOperationLabel != null || isOpeningDialog || isManualRefreshing) return
         isOpeningDialog = true
         lifecycleScope.launch {
             try {
@@ -928,6 +1137,9 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
         )
 
         loadStateJob?.cancel()
+        foregroundBroadcastSyncJob?.cancel()
+        isManualRefreshing = false
+        updateSwipeRefreshState()
         lifecycleScope.launch {
             var opCompleted = false
             try {
@@ -957,7 +1169,7 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
             } catch (ce: CancellationException) {
                 if (!opCompleted) {
                     withContext(NonCancellable + Dispatchers.IO) {
-                        runCatching { orchestrator.loadWorkspaceSnapshot() }
+                        runCatching { workspaceCoordinator.forceFullRefresh() }
                     }
                 }
                 throw ce
@@ -996,6 +1208,8 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
         maxProgress: Int = 100,
     ) {
         busyOperationLabel = label
+        isManualRefreshing = false
+        updateSwipeRefreshState()
         applyCurrentTabFilter()
         layoutBatchProgress.visibility = View.VISIBLE
         pbBatchProgress.isIndeterminate = indeterminate
@@ -1010,6 +1224,7 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
 
     private fun clearBusyState(refreshList: Boolean = true) {
         busyOperationLabel = null
+        updateSwipeRefreshState()
         pbBatchProgress.isIndeterminate = false
         layoutBatchProgress.visibility = View.GONE
         updateShizukuStatusUi()
@@ -1147,5 +1362,6 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
     companion object {
         private const val TAG = "InfiniteClonerCache"
         private const val SHIZUKU_PERMISSION_REQUEST_CODE = 1005
+        private const val FOREGROUND_BROADCAST_DEBOUNCE_MS = 350L
     }
 }

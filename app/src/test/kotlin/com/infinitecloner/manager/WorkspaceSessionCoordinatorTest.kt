@@ -8,7 +8,10 @@ import com.infinitecloner.core.clone.InstalledCloneGroup
 import com.infinitecloner.core.clone.InstalledCloneInfo
 import com.infinitecloner.core.clone.ManagerWorkspaceSnapshot
 import com.infinitecloner.core.clone.SourceAppCatalogItem
+import com.infinitecloner.core.clone.WorkspaceSyncOutcomeKind
+import com.infinitecloner.core.clone.WorkspaceSyncResult
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -176,6 +179,117 @@ class WorkspaceSessionCoordinatorTest {
         assertTrue(errorOutcome.result.isFailure)
         assertEquals(updatedSnapshot, errorOutcome.refreshedSnapshot)
         assertEquals(3, liveScanCalls)
+    }
+
+    @Test
+    fun throttlesForegroundReturnSyncUnlessPackageBroadcastSigningChangeOrThrottleElapsed() {
+        val cachedSnapshot = sampleSnapshot(includeVanishedApp = false)
+        val updatedSnapshot = sampleSnapshot(includeVanishedApp = true)
+        var clockMs = 10_000L
+        var incrementalSyncCalls = 0
+        var fullRefreshCalls = 0
+        var currentSigningKey = cachedSnapshot.signingCertificateSha256
+        var nextSyncResult = WorkspaceSyncResult(
+            snapshot = cachedSnapshot,
+            outcome = WorkspaceSyncOutcomeKind.UNCHANGED,
+        )
+
+        val coordinator = WorkspaceSessionCoordinator(
+            readCachedSnapshot = { cachedSnapshot },
+            refreshLiveSnapshot = {
+                fullRefreshCalls++
+                updatedSnapshot
+            },
+            syncIncrementalSnapshot = {
+                incrementalSyncCalls++
+                nextSyncResult
+            },
+            checkPackageInstalled = { true },
+            readCurrentSigningFingerprint = { currentSigningKey },
+            nowElapsedMs = { clockMs },
+            foregroundThrottleMs = 30_000L,
+        )
+
+        // Before initial sync runs, foreground return guard waits
+        assertFalse(coordinator.shouldSyncOnForegroundReturn())
+
+        // Cold start hits cache, then performs initial background diff sync
+        val initial = coordinator.loadInitial()
+        assertTrue(initial.fromCache)
+        val coldDiff = coordinator.syncAfterColdStartOrForeground()
+        assertEquals(WorkspaceSyncOutcomeKind.UNCHANGED, coldDiff.outcome)
+        assertEquals(1, incrementalSyncCalls)
+        assertEquals(0, fullRefreshCalls)
+
+        // Returning to foreground within throttle window (10s < 30s) with no broadcast skips sync
+        clockMs += 10_000L
+        assertFalse(coordinator.shouldSyncOnForegroundReturn())
+
+        // Unrelated broadcast action or manager's own package name does NOT mark dirty
+        assertFalse(coordinator.onPackageChangedBroadcast("android.intent.action.PACKAGE_CHANGED", "mark.via"))
+        assertFalse(coordinator.onPackageChangedBroadcast("android.intent.action.PACKAGE_ADDED", "com.infinitecloner.manager"))
+        assertFalse(coordinator.shouldSyncOnForegroundReturn())
+
+        // External package added/removed/replaced broadcast triggers foreground sync immediately even within throttle window
+        assertTrue(coordinator.onPackageChangedBroadcast("android.intent.action.PACKAGE_ADDED", "com.external.newapp"))
+        assertTrue(coordinator.hasPendingPackageChanges())
+        assertTrue(coordinator.shouldSyncOnForegroundReturn())
+
+        nextSyncResult = WorkspaceSyncResult(
+            snapshot = updatedSnapshot,
+            outcome = WorkspaceSyncOutcomeKind.INCREMENTAL_UPDATED,
+            changedPackageCount = 1,
+        )
+        val broadcastSync = coordinator.syncAfterColdStartOrForeground()
+        assertEquals(WorkspaceSyncOutcomeKind.INCREMENTAL_UPDATED, broadcastSync.outcome)
+        assertEquals(2, incrementalSyncCalls)
+        assertFalse(coordinator.hasPendingPackageChanges())
+        assertFalse(coordinator.shouldSyncOnForegroundReturn())
+
+        // Broadcast arriving DURING a sync is not lost by the sync's completion
+        val racingCoordinator = createRaceTestingCoordinator(cachedSnapshot, clockMs = { clockMs })
+        assertTrue(racingCoordinator.shouldSyncOnForegroundReturn())
+
+        // Advancing past throttle threshold (30s) triggers incremental sync even without broadcast
+        clockMs += 30_000L
+        assertTrue(coordinator.shouldSyncOnForegroundReturn())
+
+        // Manual pull-to-refresh ignores fingerprint cache, triggers full rebuild, and resets throttle window
+        assertTrue(coordinator.onPackageChangedBroadcast("android.intent.action.PACKAGE_REPLACED", "mark.via"))
+        val manual = coordinator.forceFullRefresh()
+        assertEquals(updatedSnapshot, manual)
+        assertEquals(1, fullRefreshCalls)
+        assertFalse(coordinator.hasPendingPackageChanges())
+        assertFalse(coordinator.shouldSyncOnForegroundReturn())
+
+        // Signing key change (e.g. imported in SettingsActivity) bypasses throttle
+        currentSigningKey = "ff".repeat(32)
+        assertTrue(coordinator.shouldSyncOnForegroundReturn())
+    }
+
+    private fun createRaceTestingCoordinator(
+        snapshot: ManagerWorkspaceSnapshot,
+        clockMs: () -> Long,
+    ): WorkspaceSessionCoordinator {
+        lateinit var coordinator: WorkspaceSessionCoordinator
+        var firedMidSync = false
+        coordinator = WorkspaceSessionCoordinator(
+            readCachedSnapshot = { snapshot },
+            refreshLiveSnapshot = { snapshot },
+            syncIncrementalSnapshot = {
+                if (!firedMidSync) {
+                    firedMidSync = true
+                    coordinator.onPackageChangedBroadcast("android.intent.action.PACKAGE_ADDED", "com.mid.sync")
+                }
+                WorkspaceSyncResult(snapshot, WorkspaceSyncOutcomeKind.UNCHANGED)
+            },
+            checkPackageInstalled = { true },
+            nowElapsedMs = clockMs,
+            foregroundThrottleMs = 30_000L,
+        )
+        coordinator.loadInitial()
+        coordinator.syncAfterColdStartOrForeground()
+        return coordinator
     }
 
     private fun sampleSnapshot(includeVanishedApp: Boolean): ManagerWorkspaceSnapshot {
