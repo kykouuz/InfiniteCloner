@@ -1,8 +1,10 @@
 package com.infinitecloner.manager
 
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageInfo
 import android.content.pm.PackageInstaller
@@ -12,11 +14,14 @@ import android.graphics.Canvas
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import com.infinitecloner.core.clone.CloneCrashLogPayload
 import com.infinitecloner.core.clone.CloneCrashReadStatus
 import com.infinitecloner.core.clone.CloneOrchestrator
 import com.infinitecloner.core.clone.ClonePlatformGateway
+import com.infinitecloner.core.clone.InstallMode
+import com.infinitecloner.core.clone.InstallOutcome
 import com.infinitecloner.core.clone.InstalledSourceApp
 import com.infinitecloner.core.runtime.CloneDiagnosticsContract
 import java.io.ByteArrayOutputStream
@@ -28,6 +33,8 @@ import java.util.concurrent.atomic.AtomicInteger
 class AndroidPlatformGateway(
     private val context: Context,
 ) : ClonePlatformGateway {
+
+    private val operationMonitor = PackageOperationMonitor()
 
     @Suppress("DEPRECATION")
     override fun listInstalledApps(): List<InstalledSourceApp> {
@@ -106,11 +113,24 @@ class AndroidPlatformGateway(
         context.startActivity(permissionIntent)
     }
 
-    override fun requestInstallApk(apkFile: File, clonePackageName: String): Boolean {
-        if (!apkFile.isFile) return false
+    override fun requestInstallApk(apkFile: File, clonePackageName: String): Boolean =
+        requestInstallApkOutcome(apkFile, clonePackageName).succeeded
+
+    override fun requestInstallApkOutcome(apkFile: File, clonePackageName: String): InstallOutcome {
+        if (!apkFile.isFile) {
+            return InstallOutcome(
+                succeeded = false,
+                mode = InstallMode.SYSTEM_INSTALLER,
+                message = "安装包不存在：${apkFile.name}",
+            )
+        }
         if (!canRequestSystemInstalls()) {
             openInstallPermissionSettings()
-            return false
+            return InstallOutcome(
+                succeeded = false,
+                mode = InstallMode.SYSTEM_INSTALLER,
+                message = "请先授予「安装未知应用」权限",
+            )
         }
 
         val sessionOutcome = runCatching {
@@ -121,20 +141,27 @@ class AndroidPlatformGateway(
         }
 
         // Last-resort fallback to ACTION_VIEW installer intent if PackageInstaller session setup fails
-        return dispatchViewInstallIntent(apkFile)
+        return dispatchViewInstallIntent(apkFile, clonePackageName)
     }
 
-    override fun requestUninstallPackage(packageName: String): Boolean {
+    override fun requestUninstallPackage(packageName: String): Boolean =
+        requestUninstallPackageOutcome(packageName).succeeded
+
+    override fun requestUninstallPackageOutcome(packageName: String): InstallOutcome {
+        if (!queryPackageSnapshot(packageName).isInstalled) {
+            return InstallOutcome(
+                succeeded = true,
+                mode = InstallMode.SYSTEM_INSTALLER,
+            )
+        }
         val sessionOutcome = runCatching {
             uninstallViaPackageInstaller(packageName)
         }
         if (sessionOutcome.isSuccess) {
             return sessionOutcome.getOrThrow()
         }
-        // Fallback opens the interactive system uninstall dialog asynchronously; do not report
-        // false-positive completion before the user confirms removal.
-        dispatchDeleteIntent(packageName)
-        return false
+        // Fallback opens the interactive system uninstall dialog and monitors removal + foreground return.
+        return dispatchDeleteIntent(packageName)
     }
 
     override fun launchPackage(packageName: String): Boolean {
@@ -221,27 +248,40 @@ class AndroidPlatformGateway(
         }.getOrNull()
     }
 
-    private fun uninstallViaPackageInstaller(packageName: String): Boolean {
+    private fun uninstallViaPackageInstaller(packageName: String): InstallOutcome {
         val packageInstaller = context.packageManager.packageInstaller
         val token = UUID.randomUUID().toString()
-        val pendingHandle = SystemInstallResultReceiver.registerPending(token)
-        try {
+        return runMonitoredPackageOperation(
+            type = PackageOperationType.UNINSTALL,
+            targetPackageName = packageName,
+            callbackToken = token,
+        ) {
             val pendingIntent = createSystemCallbackPendingIntent(token)
             packageInstaller.uninstall(packageName, pendingIntent.intentSender)
-            return pendingHandle.await(USER_INSTALL_TIMEOUT_SECONDS)
-        } finally {
-            SystemInstallResultReceiver.unregisterPending(token)
+            true
         }
     }
 
-    private fun dispatchDeleteIntent(packageName: String) {
+    private fun dispatchDeleteIntent(packageName: String): InstallOutcome {
         val deleteIntent = Intent(Intent.ACTION_DELETE, Uri.parse("package:$packageName")).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        runCatching { context.startActivity(deleteIntent) }
+        return runMonitoredPackageOperation(
+            type = PackageOperationType.UNINSTALL,
+            targetPackageName = packageName,
+        ) { session ->
+            val started = runCatching {
+                context.startActivity(deleteIntent)
+                true
+            }.getOrDefault(false)
+            if (started) {
+                session.notifyConfirmUiLaunched()
+            }
+            started
+        }
     }
 
-    private fun installViaPackageInstallerSession(apkFile: File, clonePackageName: String): Boolean {
+    private fun installViaPackageInstallerSession(apkFile: File, clonePackageName: String): InstallOutcome {
         val packageInstaller = context.packageManager.packageInstaller
         val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
             setAppPackageName(clonePackageName)
@@ -252,30 +292,156 @@ class AndroidPlatformGateway(
         }
 
         val token = UUID.randomUUID().toString()
-        val pendingHandle = SystemInstallResultReceiver.registerPending(token)
         var sessionId = -1
-        try {
-            sessionId = packageInstaller.createSession(params)
-            packageInstaller.openSession(sessionId).use { session ->
-                session.openWrite("base.apk", 0L, apkFile.length()).use { out ->
-                    apkFile.inputStream().use { input ->
-                        input.copyTo(out)
+        val outcome = try {
+            runMonitoredPackageOperation(
+                type = PackageOperationType.INSTALL,
+                targetPackageName = clonePackageName,
+                callbackToken = token,
+            ) {
+                sessionId = packageInstaller.createSession(params)
+                packageInstaller.openSession(sessionId).use { session ->
+                    session.openWrite("base.apk", 0L, apkFile.length()).use { out ->
+                        apkFile.inputStream().use { input ->
+                            input.copyTo(out)
+                        }
+                        session.fsync(out)
                     }
-                    session.fsync(out)
-                }
 
-                val pendingIntent = createSystemCallbackPendingIntent(token)
-                session.commit(pendingIntent.intentSender)
+                    val pendingIntent = createSystemCallbackPendingIntent(token)
+                    session.commit(pendingIntent.intentSender)
+                }
+                true
             }
-            return pendingHandle.await(USER_INSTALL_TIMEOUT_SECONDS)
         } catch (err: Exception) {
             if (sessionId != -1) {
                 runCatching { packageInstaller.abandonSession(sessionId) }
             }
             throw err
-        } finally {
-            SystemInstallResultReceiver.unregisterPending(token)
         }
+
+        if (!outcome.succeeded && sessionId != -1) {
+            runCatching { packageInstaller.abandonSession(sessionId) }
+        }
+        return outcome
+    }
+
+    private fun runMonitoredPackageOperation(
+        type: PackageOperationType,
+        targetPackageName: String,
+        callbackToken: String? = null,
+        dispatch: (MonitorSessionControl) -> Boolean,
+    ): InstallOutcome {
+        val appContext = context.applicationContext ?: context
+        val baselinePackage = queryPackageSnapshot(targetPackageName)
+        val baselineForeground = AppForegroundTracker.snapshot()
+        var receiver: BroadcastReceiver? = null
+        var fgSubscription: AutoCloseable? = null
+
+        val monitorOutcome = try {
+            operationMonitor.awaitOperation(
+                type = type,
+                baselinePackage = baselinePackage,
+                baselineForeground = baselineForeground,
+                readPackageSnapshot = { queryPackageSnapshot(targetPackageName) },
+                readForegroundState = { AppForegroundTracker.snapshot() },
+                dispatchOperation = { session ->
+                    if (callbackToken != null) {
+                        SystemInstallResultReceiver.registerPending(callbackToken, session)
+                    }
+                    fgSubscription = AppForegroundTracker.addListener { session.notifyForegroundChanged() }
+                    receiver = registerPackageChangeReceiver(appContext, targetPackageName, type, session)
+                    dispatch(session)
+                },
+            )
+        } finally {
+            if (callbackToken != null) {
+                SystemInstallResultReceiver.unregisterPending(callbackToken)
+            }
+            fgSubscription?.let { runCatching { it.close() } }
+            receiver?.let { runCatching { appContext.unregisterReceiver(it) } }
+        }
+
+        return when (monitorOutcome.status) {
+            PackageMonitorStatus.SUCCEEDED -> InstallOutcome(
+                succeeded = true,
+                mode = InstallMode.SYSTEM_INSTALLER,
+            )
+
+            PackageMonitorStatus.CANCELLED -> InstallOutcome(
+                succeeded = false,
+                mode = InstallMode.SYSTEM_INSTALLER,
+                message = monitorOutcome.message ?: "用户已取消操作",
+                cancelled = true,
+            )
+
+            PackageMonitorStatus.TIMED_OUT, PackageMonitorStatus.FAILED -> InstallOutcome(
+                succeeded = false,
+                mode = InstallMode.SYSTEM_INSTALLER,
+                message = monitorOutcome.message ?: "系统操作未完成",
+                cancelled = false,
+            )
+        }
+    }
+
+    private fun registerPackageChangeReceiver(
+        appContext: Context,
+        targetPackageName: String,
+        type: PackageOperationType,
+        session: MonitorSessionControl,
+    ): BroadcastReceiver {
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                val action = intent?.action ?: return
+                val pkg = intent.data?.schemeSpecificPart ?: return
+                if (pkg != targetPackageName) return
+
+                when (type) {
+                    PackageOperationType.UNINSTALL -> {
+                        val isReplacing = intent.getBooleanExtra(Intent.EXTRA_REPLACING, false)
+                        if (action == Intent.ACTION_PACKAGE_FULLY_REMOVED ||
+                            (action == Intent.ACTION_PACKAGE_REMOVED && !isReplacing)
+                        ) {
+                            session.notifyPackageRemovedBroadcast()
+                        }
+                    }
+
+                    PackageOperationType.INSTALL -> {
+                        if (action == Intent.ACTION_PACKAGE_ADDED ||
+                            action == Intent.ACTION_PACKAGE_REPLACED
+                        ) {
+                            session.notifyPackageUpdatedBroadcast()
+                        }
+                    }
+                }
+            }
+        }
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_PACKAGE_REMOVED)
+            addAction(Intent.ACTION_PACKAGE_FULLY_REMOVED)
+            addAction(Intent.ACTION_PACKAGE_ADDED)
+            addAction(Intent.ACTION_PACKAGE_REPLACED)
+            addDataScheme("package")
+        }
+        ContextCompat.registerReceiver(appContext, receiver, filter, ContextCompat.RECEIVER_EXPORTED)
+        return receiver
+    }
+
+    @Suppress("DEPRECATION")
+    private fun queryPackageSnapshot(packageName: String): PackageSnapshot {
+        val info = runCatching {
+            val pm = context.packageManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getPackageInfo(packageName, PackageManager.PackageInfoFlags.of(0L))
+            } else {
+                pm.getPackageInfo(packageName, 0)
+            }
+        }.getOrNull() ?: return PackageSnapshot(isInstalled = false)
+        return PackageSnapshot(
+            isInstalled = true,
+            lastUpdateTimeMs = info.lastUpdateTime,
+            versionCode = info.longVersionCode,
+        )
     }
 
     private fun createSystemCallbackPendingIntent(token: String): PendingIntent {
@@ -296,7 +462,7 @@ class AndroidPlatformGateway(
         )
     }
 
-    private fun dispatchViewInstallIntent(apkFile: File): Boolean {
+    private fun dispatchViewInstallIntent(apkFile: File, clonePackageName: String): InstallOutcome {
         val apkUri = FileProvider.getUriForFile(
             context,
             "${context.packageName}.fileprovider",
@@ -306,13 +472,23 @@ class AndroidPlatformGateway(
             setDataAndType(apkUri, "application/vnd.android.package-archive")
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        context.startActivity(installIntent)
-        return true
+        return runMonitoredPackageOperation(
+            type = PackageOperationType.INSTALL,
+            targetPackageName = clonePackageName,
+        ) { session ->
+            val started = runCatching {
+                context.startActivity(installIntent)
+                true
+            }.getOrDefault(false)
+            if (started) {
+                session.notifyConfirmUiLaunched()
+            }
+            started
+        }
     }
 
     companion object {
         private const val ICON_RENDER_SIZE = 192
-        private const val USER_INSTALL_TIMEOUT_SECONDS = 180L
         private val requestCodeSeq = AtomicInteger(2000)
     }
 }

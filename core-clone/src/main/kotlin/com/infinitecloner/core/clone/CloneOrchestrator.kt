@@ -282,6 +282,7 @@ class CloneOrchestrator(
             succeeded = outcome.succeeded,
             dataClearMode = DataClearMode.NONE,
             errorMessage = if (outcome.succeeded) null else outcome.message,
+            cancelled = outcome.cancelled,
         )
     }
 
@@ -365,6 +366,7 @@ class CloneOrchestrator(
                 succeeded = false,
                 dataClearMode = DataClearMode.NONE,
                 errorMessage = installOutcome.message,
+                cancelled = installOutcome.cancelled,
             )
         }
 
@@ -451,6 +453,7 @@ class CloneOrchestrator(
         val sourceIconPng = platformGateway.loadAppIconPng(sourceApp.packageName)
         val results = ArrayList<CloneOperationResult>(targetClones.size)
         var openedInstallSettingsInBatch = false
+        var cancelledByUser = false
 
         for ((index, entry) in targetClones.withIndex()) {
             val (installedClone, seed) = entry
@@ -540,6 +543,7 @@ class CloneOrchestrator(
                 onPermissionSettingsOpened = { openedInstallSettingsInBatch = true },
                 alreadyOpenedPermissionSettings = openedInstallSettingsInBatch,
             )
+            val itemCancelled = shouldAbortBatchOnCancel(outcome)
             val opResult = CloneOperationResult(
                 sourcePackageName = sourceApp.packageName,
                 clonePackageName = artifact.clonePackageName,
@@ -555,6 +559,7 @@ class CloneOrchestrator(
                 succeeded = outcome.succeeded,
                 dataClearMode = DataClearMode.NONE,
                 errorMessage = if (outcome.succeeded) null else outcome.message,
+                cancelled = itemCancelled,
             )
             results += opResult
 
@@ -568,13 +573,21 @@ class CloneOrchestrator(
                     cloneDisplayName = displayName,
                     stage = if (outcome.succeeded) BatchLifecycleStage.COMPLETED_ITEM else BatchLifecycleStage.FAILED_ITEM,
                     installMode = outcome.mode,
-                    message = if (outcome.succeeded) {
-                        "[$oneBasedIndex/${targetClones.size}] 已无损同步「$displayName」（槽位 #${seed.slotNumber}）"
-                    } else {
-                        "[$oneBasedIndex/${targetClones.size}] 「$displayName」覆盖安装未完成：${outcome.message ?: "请检查安装权限"}"
+                    message = when {
+                        outcome.succeeded ->
+                            "[$oneBasedIndex/${targetClones.size}] 已无损同步「$displayName」（槽位 #${seed.slotNumber}）"
+                        itemCancelled ->
+                            "[$oneBasedIndex/${targetClones.size}] 用户已取消「$displayName」覆盖升级，已中止剩余队列"
+                        else ->
+                            "[$oneBasedIndex/${targetClones.size}] 「$displayName」覆盖安装未完成：${outcome.message ?: "请检查安装权限"}"
                     },
                 ),
             )
+
+            if (itemCancelled) {
+                cancelledByUser = true
+                break
+            }
         }
 
         val (resolvedMode, fellBack) = resolveBatchExecutionMode(initialMode, results.map { it.installMode })
@@ -584,6 +597,7 @@ class CloneOrchestrator(
             items = results,
             installModeUsed = resolvedMode,
             fellBackToSystemInstaller = fellBack,
+            cancelled = cancelledByUser,
         )
     }
 
@@ -610,6 +624,7 @@ class CloneOrchestrator(
             executionMode = outcome.mode,
             succeeded = outcome.succeeded,
             errorMessage = if (outcome.succeeded) null else outcome.message,
+            cancelled = outcome.cancelled,
         )
     }
 
@@ -632,6 +647,7 @@ class CloneOrchestrator(
         }
 
         val results = ArrayList<UninstallItemResult>(targetClones.size)
+        var cancelledByUser = false
         for ((index, entry) in targetClones.withIndex()) {
             val (installedClone, seed) = entry
             val oneBasedIndex = index + 1
@@ -662,6 +678,7 @@ class CloneOrchestrator(
             if (outcome.succeeded) {
                 cleanupCachedCloneApk(installedClone.packageName)
             }
+            val itemCancelled = shouldAbortBatchOnCancel(outcome)
             val itemResult = UninstallItemResult(
                 clonePackageName = installedClone.packageName,
                 slotNumber = seed.slotNumber,
@@ -669,6 +686,7 @@ class CloneOrchestrator(
                 executionMode = outcome.mode,
                 succeeded = outcome.succeeded,
                 errorMessage = if (outcome.succeeded) null else outcome.message,
+                cancelled = itemCancelled,
             )
             results += itemResult
 
@@ -682,13 +700,21 @@ class CloneOrchestrator(
                     cloneDisplayName = displayName,
                     stage = if (outcome.succeeded) BatchLifecycleStage.COMPLETED_ITEM else BatchLifecycleStage.FAILED_ITEM,
                     installMode = outcome.mode,
-                    message = if (outcome.succeeded) {
-                        "[$oneBasedIndex/${targetClones.size}] 已卸载「$displayName」（槽位 #${seed.slotNumber}）"
-                    } else {
-                        "[$oneBasedIndex/${targetClones.size}] 「$displayName」卸载未完成：${outcome.message ?: "已取消或失败"}"
+                    message = when {
+                        outcome.succeeded ->
+                            "[$oneBasedIndex/${targetClones.size}] 已卸载「$displayName」（槽位 #${seed.slotNumber}）"
+                        itemCancelled ->
+                            "[$oneBasedIndex/${targetClones.size}] 用户已取消「$displayName」卸载，已中止剩余队列"
+                        else ->
+                            "[$oneBasedIndex/${targetClones.size}] 「$displayName」卸载未完成：${outcome.message ?: "已取消或失败"}"
                     },
                 ),
             )
+
+            if (itemCancelled) {
+                cancelledByUser = true
+                break
+            }
         }
 
         val (resolvedMode, fellBack) = resolveBatchExecutionMode(initialMode, results.map { it.executionMode })
@@ -698,6 +724,7 @@ class CloneOrchestrator(
             items = results,
             executionModeUsed = resolvedMode,
             fellBackToSystemUninstaller = fellBack,
+            cancelled = cancelledByUser,
         )
     }
 
@@ -788,6 +815,7 @@ class CloneOrchestrator(
         val sharedRemark = request.remark?.trim()?.takeIf { it.isNotEmpty() }
         val items = ArrayList<BatchCloneItemResult>(allocatedSlots.size)
         var openedInstallSettingsInBatch = false
+        var cancelledByUser = false
 
         for ((index, slotNumber) in allocatedSlots.withIndex()) {
             val oneBasedIndex = index + 1
@@ -872,6 +900,7 @@ class CloneOrchestrator(
                 onPermissionSettingsOpened = { openedInstallSettingsInBatch = true },
                 alreadyOpenedPermissionSettings = openedInstallSettingsInBatch,
             )
+            val itemCancelled = shouldAbortBatchOnCancel(outcome)
             val creationResult = CloneCreationResult(
                 sourcePackageName = sourceApp.packageName,
                 clonePackageName = artifact.clonePackageName,
@@ -894,6 +923,7 @@ class CloneOrchestrator(
                 installMode = outcome.mode,
                 installSucceeded = outcome.succeeded,
                 errorMessage = if (outcome.succeeded) null else outcome.message,
+                cancelled = itemCancelled,
             )
 
             onProgress(
@@ -904,13 +934,21 @@ class CloneOrchestrator(
                     cloneDisplayName = cloneDisplayName,
                     stage = if (outcome.succeeded) BatchCloneStage.COMPLETED_ITEM else BatchCloneStage.FAILED_ITEM,
                     installMode = outcome.mode,
-                    message = if (outcome.succeeded) {
-                        "[$oneBasedIndex/${request.count}] 已完成「$cloneDisplayName」（槽位 #$slotNumber）"
-                    } else {
-                        "[$oneBasedIndex/${request.count}] 「$cloneDisplayName」安装未完成：${outcome.message ?: "请检查安装权限"}"
+                    message = when {
+                        outcome.succeeded ->
+                            "[$oneBasedIndex/${request.count}] 已完成「$cloneDisplayName」（槽位 #$slotNumber）"
+                        itemCancelled ->
+                            "[$oneBasedIndex/${request.count}] 用户已取消「$cloneDisplayName」安装，已中止剩余队列"
+                        else ->
+                            "[$oneBasedIndex/${request.count}] 「$cloneDisplayName」安装未完成：${outcome.message ?: "请检查安装权限"}"
                     },
                 ),
             )
+
+            if (itemCancelled) {
+                cancelledByUser = true
+                break
+            }
         }
 
         val (resolvedBatchMode, fellBackMidQueue) = resolveBatchExecutionMode(initialMode, items.map { it.installMode })
@@ -922,6 +960,7 @@ class CloneOrchestrator(
             items = items,
             installModeUsed = resolvedBatchMode,
             fellBackToSystemInstaller = fellBackMidQueue,
+            cancelled = cancelledByUser,
         )
     }
 
@@ -1067,11 +1106,16 @@ class CloneOrchestrator(
                         message = MISSING_INSTALL_PERMISSION_ERROR,
                     )
                 } else {
-                    val dispatched = platformGateway.requestInstallApk(apkFile, clonePackageName)
+                    val outcome = platformGateway.requestInstallApkOutcome(apkFile, clonePackageName)
                     InstallOutcome(
-                        succeeded = dispatched,
+                        succeeded = outcome.succeeded,
                         mode = InstallMode.SYSTEM_INSTALLER,
-                        message = if (dispatched) null else "系统安装器未完成安装或缺少未知应用安装权限",
+                        message = if (outcome.succeeded) {
+                            null
+                        } else {
+                            outcome.message ?: "系统安装器未完成安装或缺少未知应用安装权限"
+                        },
+                        cancelled = outcome.cancelled,
                     )
                 }
             },
@@ -1082,15 +1126,23 @@ class CloneOrchestrator(
         return dispatchPrivilegedOrFallback(
             silentAction = { it.uninstallSilently(clonePackageName) },
             fallbackAction = {
-                val dispatched = platformGateway.requestUninstallPackage(clonePackageName)
+                val outcome = platformGateway.requestUninstallPackageOutcome(clonePackageName)
                 InstallOutcome(
-                    succeeded = dispatched,
+                    succeeded = outcome.succeeded,
                     mode = InstallMode.SYSTEM_INSTALLER,
-                    message = if (dispatched) null else "系统卸载器未完成卸载或用户取消操作",
+                    message = if (outcome.succeeded) {
+                        null
+                    } else {
+                        outcome.message ?: "系统卸载器未完成卸载或用户取消操作"
+                    },
+                    cancelled = outcome.cancelled,
                 )
             },
         )
     }
+
+    private fun shouldAbortBatchOnCancel(outcome: InstallOutcome): Boolean =
+        outcome.mode == InstallMode.SYSTEM_INSTALLER && outcome.cancelled
 
     private inline fun dispatchPrivilegedOrFallback(
         silentAction: (PrivilegedApkInstaller) -> InstallOutcome,
@@ -1100,7 +1152,7 @@ class CloneOrchestrator(
         if (shizuku != null && shizuku.status() == ShizukuStatus.READY) {
             val outcome = runCatching { silentAction(shizuku) }.getOrNull()
             if (outcome != null && !outcome.requiresFallback) {
-                return outcome.copy(mode = InstallMode.SHIZUKU_SILENT)
+                return outcome.copy(mode = InstallMode.SHIZUKU_SILENT, cancelled = false)
             }
         }
         return fallbackAction()

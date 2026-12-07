@@ -1409,6 +1409,343 @@ class CloneOrchestratorTest {
         assertTrue(via3.clonePackageName in gateway.uninstallRequests)
     }
 
+    @Test
+    fun abortsRemainingSystemUninstallQueueImmediatelyUponUserCancelAndSummarizesCounts() {
+        val ulearningApk = createDummyApk("cancel_uninst_ul.apk", entries = listOf("classes.dex", "lib/arm64-v8a/liba.so"))
+        val stubFixture = loadStubTemplateFixture()
+
+        val gateway = FakeClonePlatformGateway(
+            apps = listOf(
+                InstalledSourceApp(
+                    packageName = "cn.ulearning.yxy",
+                    displayName = "优学院",
+                    versionName = "1.9.85",
+                    versionCode = 100L,
+                    baseApkPath = ulearningApk,
+                ),
+            ),
+            autoRegisterInstalledClones = true,
+            onSystemUninstall = { pkg ->
+                if (pkg.endsWith(".s2")) {
+                    InstallOutcome(
+                        succeeded = false,
+                        mode = InstallMode.SYSTEM_INSTALLER,
+                        message = "用户已取消卸载",
+                        cancelled = true,
+                    )
+                } else {
+                    InstallOutcome(succeeded = true, mode = InstallMode.SYSTEM_INSTALLER)
+                }
+            },
+        )
+        val orchestrator = CloneOrchestrator(
+            platformGateway = gateway,
+            storageDir = tempFolder.newFolder("cancel_uninstall_storage"),
+            stubTemplateApkProvider = { stubFixture },
+        )
+
+        val c1 = orchestrator.createClone("cn.ulearning.yxy", slotNumber = 1)
+        val c2 = orchestrator.createClone("cn.ulearning.yxy", slotNumber = 2)
+        val c3 = orchestrator.createClone("cn.ulearning.yxy", slotNumber = 3)
+        val c4 = orchestrator.createClone("cn.ulearning.yxy", slotNumber = 4)
+
+        val progressEvents = mutableListOf<BatchLifecycleProgress>()
+        val result = orchestrator.uninstallClonesForSource(
+            sourcePackageName = "cn.ulearning.yxy",
+            onProgress = { progressEvents += it },
+        )
+
+        assertTrue(result.cancelled)
+        assertEquals(4, result.totalCount)
+        assertEquals(1, result.succeededCount)
+        assertEquals(3, result.failedCount)
+        assertEquals(2, result.items.size)
+        assertEquals(InstallMode.SYSTEM_INSTALLER, result.executionModeUsed)
+        assertEquals(listOf(c1.clonePackageName, c2.clonePackageName), gateway.uninstallRequests)
+        assertEquals(
+            listOf(c2.clonePackageName, c3.clonePackageName, c4.clonePackageName),
+            orchestrator.listInstalledCloneGroups().single().clones.map { it.clonePackageName },
+        )
+        assertTrue(progressEvents.none { it.clonePackageName == c3.clonePackageName || it.clonePackageName == c4.clonePackageName })
+    }
+
+    @Test
+    fun abortsRemainingSystemBatchCreateAndOverlayUpgradeQueuesUponUserCancel() {
+        val ulearningApk = createDummyApk("cancel_inst_ul.apk", entries = listOf("classes.dex", "lib/arm64-v8a/liba.so"))
+        val stubFixture = loadStubTemplateFixture()
+
+        var failSlot2Install = true
+        val gateway = FakeClonePlatformGateway(
+            apps = listOf(
+                InstalledSourceApp(
+                    packageName = "cn.ulearning.yxy",
+                    displayName = "优学院",
+                    versionName = "1.9.85",
+                    versionCode = 100L,
+                    baseApkPath = ulearningApk,
+                ),
+            ),
+            autoRegisterInstalledClones = true,
+            onSystemInstall = { _, clonePkg ->
+                if (failSlot2Install && clonePkg.endsWith(".s2")) {
+                    InstallOutcome(
+                        succeeded = false,
+                        mode = InstallMode.SYSTEM_INSTALLER,
+                        message = "用户已取消安装",
+                        cancelled = true,
+                    )
+                } else {
+                    InstallOutcome(succeeded = true, mode = InstallMode.SYSTEM_INSTALLER)
+                }
+            },
+        )
+        val orchestrator = CloneOrchestrator(
+            platformGateway = gateway,
+            storageDir = tempFolder.newFolder("cancel_batch_install_storage"),
+            stubTemplateApkProvider = { stubFixture },
+        )
+
+        // 1. Batch creation: slot #1 succeeds, slot #2 cancelled -> slots #3 and #4 must NOT be built/dispatched
+        val createBatch = orchestrator.createClonesBatch(
+            BatchCloneRequest(sourcePackageName = "cn.ulearning.yxy", count = 4),
+        )
+        assertTrue(createBatch.cancelled)
+        assertEquals(4, createBatch.requestedCount)
+        assertEquals(1, createBatch.succeededCount)
+        assertEquals(3, createBatch.failedCount)
+        assertEquals(2, createBatch.items.size)
+        assertEquals(listOf(1, 2), gateway.installRequests.map { if (it.second.endsWith(".s1")) 1 else 2 })
+
+        // Create two more clones (#2, #3) without cancel so we have 3 installed clones for upgrade cancel test
+        failSlot2Install = false
+        orchestrator.createClone("cn.ulearning.yxy", slotNumber = 2)
+        orchestrator.createClone("cn.ulearning.yxy", slotNumber = 3)
+        gateway.installRequests.clear()
+
+        // Bump source app permissions -> all 3 clones need overlay upgrade
+        gateway.updateInstalledApp("cn.ulearning.yxy") {
+            it.copy(
+                versionName = "2.0.0",
+                versionCode = 200L,
+                requestedPermissions = it.requestedPermissions + "android.permission.CAMERA",
+            )
+        }
+        failSlot2Install = true
+
+        // 2. Overlay upgrade: clone #1 succeeds, clone #2 cancelled -> clone #3 must NOT be dispatched
+        val upgradeBatch = orchestrator.upgradeClonesForSource("cn.ulearning.yxy")
+        assertTrue(upgradeBatch.cancelled)
+        assertEquals(3, upgradeBatch.totalCount)
+        assertEquals(1, upgradeBatch.succeededCount)
+        assertEquals(2, upgradeBatch.failedCount)
+        assertEquals(2, upgradeBatch.items.size)
+        assertEquals(2, gateway.installRequests.size)
+        assertFalse(gateway.installRequests.any { it.second.endsWith(".s3") })
+    }
+
+    @Test
+    fun abortsOnSystemCancelAfterShizukuMidQueueFallbackWhileShizukuSilentSkipsSingleFailures() {
+        val ulearningApk = createDummyApk("shizuku_skip_ul.apk", entries = listOf("classes.dex", "lib/arm64-v8a/liba.so"))
+        val stubFixture = loadStubTemplateFixture()
+
+        val gateway = FakeClonePlatformGateway(
+            apps = listOf(
+                InstalledSourceApp(
+                    packageName = "cn.ulearning.yxy",
+                    displayName = "优学院",
+                    versionName = "1.9.85",
+                    versionCode = 100L,
+                    baseApkPath = ulearningApk,
+                ),
+            ),
+            autoRegisterInstalledClones = true,
+            onSystemUninstall = { pkg ->
+                if (pkg.endsWith(".s2")) {
+                    InstallOutcome(
+                        succeeded = false,
+                        mode = InstallMode.SYSTEM_INSTALLER,
+                        message = "用户已取消卸载",
+                        cancelled = true,
+                    )
+                } else {
+                    InstallOutcome(succeeded = true, mode = InstallMode.SYSTEM_INSTALLER)
+                }
+            },
+        )
+
+        // 1. Shizuku silent mode: single-package failures (requiresFallback = false) NEVER abort the batch across create, upgrade, and uninstall
+        var failInstallSuffix = ".s2"
+        val silentFlakyShizuku = FakePrivilegedApkInstaller(
+            currentStatus = ShizukuStatus.READY,
+            onInstall = { apkFile, clonePkg ->
+                if (clonePkg.endsWith(failInstallSuffix)) {
+                    InstallOutcome(
+                        succeeded = false,
+                        mode = InstallMode.SHIZUKU_SILENT,
+                        message = "ERR:1:INSTALL_FAILED_INSUFFICIENT_STORAGE",
+                        requiresFallback = false,
+                    )
+                } else {
+                    gateway.registerInstalledApk(apkFile, clonePkg)
+                    InstallOutcome(succeeded = true, mode = InstallMode.SHIZUKU_SILENT)
+                }
+            },
+            onUninstall = { clonePkg ->
+                if (clonePkg.endsWith(".s1")) {
+                    InstallOutcome(
+                        succeeded = false,
+                        mode = InstallMode.SHIZUKU_SILENT,
+                        message = "ERR:1:DELETE_FAILED_INTERNAL_ERROR",
+                        requiresFallback = false,
+                    )
+                } else {
+                    gateway.removeInstalledApp(clonePkg)
+                    InstallOutcome(succeeded = true, mode = InstallMode.SHIZUKU_SILENT)
+                }
+            },
+        )
+
+        val storageDir = tempFolder.newFolder("shizuku_skip_storage")
+        val shizukuOrchestrator = CloneOrchestrator(
+            platformGateway = gateway,
+            storageDir = storageDir,
+            stubTemplateApkProvider = { stubFixture },
+            privilegedInstaller = silentFlakyShizuku,
+        )
+
+        val batchCreate = shizukuOrchestrator.createClonesBatch(
+            BatchCloneRequest(sourcePackageName = "cn.ulearning.yxy", count = 3),
+        )
+        assertFalse(batchCreate.cancelled)
+        assertEquals(3, batchCreate.items.size)
+        assertEquals(2, batchCreate.succeededCount)
+        assertEquals(1, batchCreate.failedCount)
+        assertEquals(3, silentFlakyShizuku.silentInstallRequests.size)
+
+        // Create slot #4 so installed clones are #1, #3, #4, then make #3 fail during upgrade while #1 and #4 succeed
+        shizukuOrchestrator.createClone("cn.ulearning.yxy", slotNumber = 4)
+        silentFlakyShizuku.silentInstallRequests.clear()
+        failInstallSuffix = ".s3"
+
+        val batchUpgrade = shizukuOrchestrator.upgradeClonesForSource("cn.ulearning.yxy")
+        assertFalse(batchUpgrade.cancelled)
+        assertEquals(3, batchUpgrade.items.size)
+        assertEquals(2, batchUpgrade.succeededCount)
+        assertEquals(1, batchUpgrade.failedCount)
+        assertEquals(3, silentFlakyShizuku.silentInstallRequests.size)
+
+        // Shizuku uninstall: #1 fails silently -> #3 and #4 must STILL be uninstalled!
+        val batchUninstall = shizukuOrchestrator.uninstallClonesForSource("cn.ulearning.yxy")
+        assertFalse(batchUninstall.cancelled)
+        assertEquals(3, batchUninstall.items.size)
+        assertEquals(2, batchUninstall.succeededCount)
+        assertEquals(1, batchUninstall.failedCount)
+        assertEquals(3, silentFlakyShizuku.silentUninstallRequests.size)
+        assertEquals(listOf(1), orchestratorRemainingSlots(shizukuOrchestrator))
+
+        // 2. Shizuku drops mid-uninstall -> falls back to system uninstaller -> user cancels item #2 -> item #3 aborted
+        gateway.registerInstalledApk(
+            shizukuOrchestrator.createClone("cn.ulearning.yxy", slotNumber = 2).apkFile,
+            CloneOrchestrator.buildClonePackageName("cn.ulearning.yxy", 2),
+        )
+        gateway.registerInstalledApk(
+            shizukuOrchestrator.createClone("cn.ulearning.yxy", slotNumber = 3).apkFile,
+            CloneOrchestrator.buildClonePackageName("cn.ulearning.yxy", 3),
+        )
+        gateway.uninstallRequests.clear()
+
+        var dropCalls = 0
+        val droppingShizuku = FakePrivilegedApkInstaller(
+            currentStatus = ShizukuStatus.READY,
+            onUninstall = { clonePkg ->
+                dropCalls++
+                if (dropCalls == 1) {
+                    gateway.removeInstalledApp(clonePkg)
+                    InstallOutcome(succeeded = true, mode = InstallMode.SHIZUKU_SILENT)
+                } else {
+                    InstallOutcome(
+                        succeeded = false,
+                        mode = InstallMode.SHIZUKU_SILENT,
+                        message = "Shizuku binder lost",
+                        requiresFallback = true,
+                    )
+                }
+            },
+        )
+        val midDropOrchestrator = CloneOrchestrator(
+            platformGateway = gateway,
+            storageDir = storageDir,
+            stubTemplateApkProvider = { stubFixture },
+            privilegedInstaller = droppingShizuku,
+        )
+
+        val fallbackCancelResult = midDropOrchestrator.uninstallClonesForSource("cn.ulearning.yxy")
+        assertTrue(fallbackCancelResult.cancelled)
+        assertTrue(fallbackCancelResult.fellBackToSystemUninstaller)
+        assertEquals(3, fallbackCancelResult.totalCount)
+        assertEquals(1, fallbackCancelResult.succeededCount)
+        assertEquals(2, fallbackCancelResult.failedCount)
+        assertEquals(2, fallbackCancelResult.items.size)
+        assertEquals(listOf(CloneOrchestrator.buildClonePackageName("cn.ulearning.yxy", 2)), gateway.uninstallRequests)
+    }
+
+    @Test
+    fun propagatesCancellationFlagOnSingleRemarkResetAndUninstallOperations() {
+        val ulearningApk = createDummyApk("single_cancel_ul.apk", entries = listOf("classes.dex"))
+        val stubFixture = loadStubTemplateFixture()
+
+        var cancelNextSystemOp = false
+        val gateway = FakeClonePlatformGateway(
+            apps = listOf(
+                InstalledSourceApp(
+                    packageName = "cn.ulearning.yxy",
+                    displayName = "优学院",
+                    versionName = "1.9.85",
+                    versionCode = 100L,
+                    baseApkPath = ulearningApk,
+                ),
+            ),
+            autoRegisterInstalledClones = true,
+            onSystemInstall = { _, _ ->
+                if (cancelNextSystemOp) {
+                    InstallOutcome(succeeded = false, mode = InstallMode.SYSTEM_INSTALLER, message = "用户已取消安装", cancelled = true)
+                } else {
+                    InstallOutcome(succeeded = true, mode = InstallMode.SYSTEM_INSTALLER)
+                }
+            },
+            onSystemUninstall = { _ ->
+                if (cancelNextSystemOp) {
+                    InstallOutcome(succeeded = false, mode = InstallMode.SYSTEM_INSTALLER, message = "用户已取消卸载", cancelled = true)
+                } else {
+                    InstallOutcome(succeeded = true, mode = InstallMode.SYSTEM_INSTALLER)
+                }
+            },
+        )
+        val orchestrator = CloneOrchestrator(
+            platformGateway = gateway,
+            storageDir = tempFolder.newFolder("single_cancel_storage"),
+            stubTemplateApkProvider = { stubFixture },
+        )
+
+        val clone = orchestrator.createClone("cn.ulearning.yxy", slotNumber = 1)
+        cancelNextSystemOp = true
+
+        val remarkRes = orchestrator.updateCloneRemark(clone.clonePackageName, "新备注")
+        assertFalse(remarkRes.succeeded)
+        assertTrue(remarkRes.cancelled)
+
+        val resetRes = orchestrator.resetCloneDevice(clone.clonePackageName)
+        assertFalse(resetRes.succeeded)
+        assertTrue(resetRes.cancelled)
+
+        val uninstallRes = orchestrator.uninstallClone(clone.clonePackageName)
+        assertFalse(uninstallRes.succeeded)
+        assertTrue(uninstallRes.cancelled)
+    }
+
+    private fun orchestratorRemainingSlots(orchestrator: CloneOrchestrator): List<Int> =
+        orchestrator.listInstalledCloneGroups().flatMap { grp -> grp.clones.map { it.slotNumber } }
+
     private fun loadStubTemplateFixture(): File {
         val stream = requireNotNull(
             javaClass.classLoader.getResourceAsStream("fixtures/stub-template-fixture.apk"),
@@ -1828,6 +2165,8 @@ class CloneOrchestratorTest {
         private val icons: Map<String, ByteArray> = emptyMap(),
         private val allowSystemInstalls: Boolean = true,
         private val autoRegisterInstalledClones: Boolean = false,
+        private val onSystemInstall: ((File, String) -> InstallOutcome)? = null,
+        private val onSystemUninstall: ((String) -> InstallOutcome)? = null,
     ) : ClonePlatformGateway {
         val installedApps = apps.toMutableList()
         private val cloneCrashLogs = mutableMapOf<String, CloneCrashLogPayload>()
@@ -1839,19 +2178,37 @@ class CloneOrchestratorTest {
 
         override fun listInstalledApps(): List<InstalledSourceApp> = installedApps.toList()
 
-        override fun requestInstallApk(apkFile: File, clonePackageName: String): Boolean {
+        override fun requestInstallApk(apkFile: File, clonePackageName: String): Boolean =
+            requestInstallApkOutcome(apkFile, clonePackageName).succeeded
+
+        override fun requestInstallApkOutcome(apkFile: File, clonePackageName: String): InstallOutcome {
             installRequests += apkFile to clonePackageName
-            if (!allowSystemInstalls) return false
-            if (autoRegisterInstalledClones) {
+            if (!allowSystemInstalls) {
+                return InstallOutcome(
+                    succeeded = false,
+                    mode = InstallMode.SYSTEM_INSTALLER,
+                    message = "请先授予「安装未知应用」权限",
+                )
+            }
+            val outcome = onSystemInstall?.invoke(apkFile, clonePackageName)
+                ?: InstallOutcome(succeeded = true, mode = InstallMode.SYSTEM_INSTALLER)
+            if (outcome.succeeded && autoRegisterInstalledClones) {
                 registerInstalledApk(apkFile, clonePackageName)
             }
-            return true
+            return outcome
         }
 
-        override fun requestUninstallPackage(packageName: String): Boolean {
+        override fun requestUninstallPackage(packageName: String): Boolean =
+            requestUninstallPackageOutcome(packageName).succeeded
+
+        override fun requestUninstallPackageOutcome(packageName: String): InstallOutcome {
             uninstallRequests += packageName
-            installedApps.removeAll { it.packageName == packageName }
-            return true
+            val outcome = onSystemUninstall?.invoke(packageName)
+                ?: InstallOutcome(succeeded = true, mode = InstallMode.SYSTEM_INSTALLER)
+            if (outcome.succeeded) {
+                installedApps.removeAll { it.packageName == packageName }
+            }
+            return outcome
         }
 
         override fun launchPackage(packageName: String): Boolean {

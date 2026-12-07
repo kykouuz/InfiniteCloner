@@ -50,6 +50,7 @@ data class InstallOutcome(
     val mode: InstallMode,
     val message: String? = null,
     val requiresFallback: Boolean = false,
+    val cancelled: Boolean = false,
 )
 
 data class CloneCreationResult(
@@ -97,6 +98,7 @@ data class BatchCloneItemResult(
     val installMode: InstallMode,
     val installSucceeded: Boolean,
     val errorMessage: String? = null,
+    val cancelled: Boolean = false,
 )
 
 data class BatchCloneResult(
@@ -106,9 +108,10 @@ data class BatchCloneResult(
     val items: List<BatchCloneItemResult>,
     val installModeUsed: InstallMode,
     val fellBackToSystemInstaller: Boolean = false,
+    val cancelled: Boolean = false,
 ) {
     val succeededCount: Int get() = items.count { it.installSucceeded }
-    val failedCount: Int get() = items.size - succeededCount
+    val failedCount: Int get() = (requestedCount - succeededCount).coerceAtLeast(0)
 }
 
 enum class CloneVersionSyncStatus {
@@ -175,6 +178,7 @@ data class CloneOperationResult(
     val succeeded: Boolean,
     val dataClearMode: DataClearMode = DataClearMode.NONE,
     val errorMessage: String? = null,
+    val cancelled: Boolean = false,
 )
 
 enum class BatchLifecycleOperation {
@@ -206,9 +210,10 @@ data class BatchUpgradeResult(
     val items: List<CloneOperationResult>,
     val installModeUsed: InstallMode,
     val fellBackToSystemInstaller: Boolean = false,
+    val cancelled: Boolean = false,
 ) {
     val succeededCount: Int get() = items.count { it.succeeded }
-    val failedCount: Int get() = items.size - succeededCount
+    val failedCount: Int get() = (totalCount - succeededCount).coerceAtLeast(0)
 }
 
 data class UninstallItemResult(
@@ -218,6 +223,7 @@ data class UninstallItemResult(
     val executionMode: InstallMode,
     val succeeded: Boolean,
     val errorMessage: String? = null,
+    val cancelled: Boolean = false,
 )
 
 data class BatchUninstallResult(
@@ -226,9 +232,10 @@ data class BatchUninstallResult(
     val items: List<UninstallItemResult>,
     val executionModeUsed: InstallMode,
     val fellBackToSystemUninstaller: Boolean = false,
+    val cancelled: Boolean = false,
 ) {
     val succeededCount: Int get() = items.count { it.succeeded }
-    val failedCount: Int get() = items.size - succeededCount
+    val failedCount: Int get() = (totalCount - succeededCount).coerceAtLeast(0)
 }
 
 data class SigningKeySummary(
@@ -361,10 +368,30 @@ class IncompatibleSourceAppException(
 interface ClonePlatformGateway {
     fun listInstalledApps(): List<InstalledSourceApp>
     fun requestInstallApk(apkFile: File, clonePackageName: String): Boolean
+    fun requestInstallApkOutcome(apkFile: File, clonePackageName: String): InstallOutcome =
+        if (requestInstallApk(apkFile, clonePackageName)) {
+            InstallOutcome(succeeded = true, mode = InstallMode.SYSTEM_INSTALLER)
+        } else {
+            InstallOutcome(
+                succeeded = false,
+                mode = InstallMode.SYSTEM_INSTALLER,
+                message = "系统安装器未完成安装或缺少未知应用安装权限",
+            )
+        }
     fun loadAppIconPng(packageName: String): ByteArray? = null
     fun canRequestSystemInstalls(): Boolean = true
     fun openInstallPermissionSettings() = Unit
     fun requestUninstallPackage(packageName: String): Boolean = false
+    fun requestUninstallPackageOutcome(packageName: String): InstallOutcome =
+        if (requestUninstallPackage(packageName)) {
+            InstallOutcome(succeeded = true, mode = InstallMode.SYSTEM_INSTALLER)
+        } else {
+            InstallOutcome(
+                succeeded = false,
+                mode = InstallMode.SYSTEM_INSTALLER,
+                message = "系统卸载器未完成卸载或用户取消操作",
+            )
+        }
     fun launchPackage(packageName: String): Boolean = false
     fun openKeepAliveSettings(packageName: String): Boolean = false
     fun readCloneCrashSummary(clonePackageName: String): CloneCrashLogPayload? = null
