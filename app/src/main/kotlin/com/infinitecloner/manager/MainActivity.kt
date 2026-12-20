@@ -1103,7 +1103,7 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
                 }
                 BatchCreateDialogHelper.show(
                     activity = this@MainActivity,
-                    packageManager = packageManager,
+                    iconLoader = iconLoader,
                     item = catalogItem,
                     occupiedSlots = occupiedSlots,
                     installMode = orchestrator.currentInstallMode(),
