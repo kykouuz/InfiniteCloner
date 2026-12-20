@@ -77,6 +77,39 @@ internal object DualFaceBinderHooks {
         "device_identifiers",
     )
 
+    /**
+     * Core services that MUST be intercepted eagerly during attachBaseContext() even if not yet
+     * present in ServiceManager.sCache, because later first-time callers would otherwise fetch
+     * and cache the unwrapped IBinder directly.
+     *
+     * - "activity" (IActivityManager): dual-face identity, getContentProvider wrapping
+     *   (Settings.Secure.ANDROID_ID / vivo IdProvider OAID & source-owned authority redirection),
+     *   and Activity/Service intent rewriting.
+     * - "activity_task" (IActivityTaskManager): Android 10+ Activity launch & task identity alignment.
+     * - "appops" (IAppOpsService): validates caller packageName vs UID on op checks; skipping eager
+     *   hook risks SecurityException on early AppOpsManager initialization.
+     * - "device_identifiers" (IDeviceIdentifiersPolicyService): explicit VirtualDeviceProfile spoofing
+     *   for getSerial / getSerialForPackage.
+     * - "mount" (IStorageManager): explicit mkdirs path redirection for external private storage isolation.
+     *
+     * Note: "package" is hooked separately with PackageManagerInvocationHandler inside
+     * hookPackageManager(); "permissionmgr", "notification", and "window" are already populated
+     * by hookCachedStaticServices() so they hit sCache without extra IPC here.
+     */
+    internal val EAGER_CORE_SERVICES: Set<String> = setOf(
+        "activity",
+        "activity_task",
+        "appops",
+        "device_identifiers",
+        "mount",
+    )
+
+    private data class ServiceCacheHookStats(
+        val hookedFromCache: Int,
+        val hookedEagerly: Int,
+        val skippedNotCached: Int,
+    )
+
     private data class HookContext(
         val identity: CloneIdentityContext,
         val storageContext: CloneStoragePolicyContext,
@@ -100,6 +133,8 @@ internal object DualFaceBinderHooks {
             virtualDeviceProfile = virtualDeviceProfile,
         )
 
+        val startNanos = System.nanoTime()
+
         // 1. Hook IPackageManager (ActivityThread.sPackageManager + Context.packageManager.mPM + ServiceManager)
         hookPackageManager(base, identity, genuineSourcePackageInfo, cloneBaseAppInfo)
 
@@ -109,12 +144,16 @@ internal object DualFaceBinderHooks {
         // 3. Hook PermissionManager, NotificationManager, WindowManager, Settings & cached providers
         hookCachedStaticServices(hookContext)
 
-        // 4. Hook ServiceManager.sCache entries so all newly fetched managers use our dual-face proxy
-        hookServiceManagerCache(hookContext)
+        // 4. Hook ServiceManager.sCache entries: wrap already-cached services without IPC,
+        // and eagerly fetch only EAGER_CORE_SERVICES to minimize cold-start Binder IPC overhead.
+        val stats = hookServiceManagerCache(hookContext)
+        val elapsedMs = (System.nanoTime() - startNanos) / 1_000_000L
 
         Log.i(
             TAG,
-            "Dual-face Binder & VirtualDeviceProfile hooks installed: source=${identity.sourcePackageName}, clone=${identity.clonePackageName}, uid=${identity.cloneUid}",
+            "Dual-face Binder & VirtualDeviceProfile hooks installed in ${elapsedMs}ms: " +
+                "source=${identity.sourcePackageName}, clone=${identity.clonePackageName}, uid=${identity.cloneUid}, " +
+                "sCacheHooked=${stats.hookedFromCache}, eagerFetched=${stats.hookedEagerly}, skippedUnloaded=${stats.skippedNotCached}",
         )
     }
 
@@ -368,16 +407,39 @@ internal object DualFaceBinderHooks {
 
     @Suppress("UNCHECKED_CAST")
     @SuppressLint("PrivateApi")
-    private fun hookServiceManagerCache(hookContext: HookContext) {
+    private fun hookServiceManagerCache(hookContext: HookContext): ServiceCacheHookStats {
+        var hookedFromCache = 0
+        var hookedEagerly = 0
+        var skippedNotCached = 0
         runCatching {
             val smClass = Class.forName("android.os.ServiceManager")
-            val getServiceMethod = AndroidReflection.findMethod(smClass, "getService", String::class.java) ?: return
-            val sCacheField = AndroidReflection.findField(smClass, "sCache") ?: return
-            val sCache = sCacheField.get(null) as? MutableMap<String, IBinder> ?: return
+            val getServiceMethod = AndroidReflection.findMethod(smClass, "getService", String::class.java)
+                ?: return@runCatching
+            val sCacheField = AndroidReflection.findField(smClass, "sCache") ?: return@runCatching
+            val sCache = sCacheField.get(null) as? MutableMap<String, IBinder> ?: return@runCatching
 
             for (serviceName in SYSTEM_SERVICES_TO_HOOK) {
                 runCatching {
-                    val rawBinder = sCache[serviceName] ?: (getServiceMethod.invoke(null, serviceName) as? IBinder)
+                    val cachedBinder = sCache[serviceName]
+                    val rawBinder = when {
+                        cachedBinder != null -> {
+                            if (!Proxy.isProxyClass(cachedBinder.javaClass)) {
+                                hookedFromCache++
+                            }
+                            cachedBinder
+                        }
+                        serviceName in EAGER_CORE_SERVICES -> {
+                            val fetched = getServiceMethod.invoke(null, serviceName) as? IBinder
+                            if (fetched != null && !Proxy.isProxyClass(fetched.javaClass)) {
+                                hookedEagerly++
+                            }
+                            fetched
+                        }
+                        else -> {
+                            skippedNotCached++
+                            null
+                        }
+                    }
                     if (rawBinder != null && !Proxy.isProxyClass(rawBinder.javaClass)) {
                         val proxyBinder = Proxy.newProxyInstance(
                             IBinder::class.java.classLoader,
@@ -391,6 +453,11 @@ internal object DualFaceBinderHooks {
         }.onFailure {
             Log.w(TAG, "Failed hooking ServiceManager.sCache", it)
         }
+        return ServiceCacheHookStats(
+            hookedFromCache = hookedFromCache,
+            hookedEagerly = hookedEagerly,
+            skippedNotCached = skippedNotCached,
+        )
     }
 
     private fun wrapInterface(
