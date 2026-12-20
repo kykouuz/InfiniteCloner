@@ -118,7 +118,7 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="10dp"
-                    android:text="SHA-256 证书指纹"
+                    android:text="@string/settings_fingerprint_label"
                     android:textColor="#64748B"
                     android:textSize="11sp" />
 
@@ -234,7 +234,7 @@
                 <TextView
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:text="故障排查与日志提取"
+                    android:text="@string/settings_troubleshoot_title"
                     android:textColor="#0F172A"
                     android:textSize="15sp"
                     android:textStyle="bold" />
@@ -243,7 +243,7 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="6dp"
-                    android:text="汇总读取各分身实例记录的脱敏启动异常摘要与系统环境信息，一键复制用于排查加固或兼容性问题。"
+                    android:text="@string/settings_troubleshoot_desc"
                     android:textColor="#475569"
                     android:textSize="12sp" />
 

@@ -103,7 +103,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="8dp"
-            android:text="正在汇总本机环境信息与分身异常摘要…"
+            android:text="@string/diagnostics_loading_status"
             android:textColor="#475569"
             android:textSize="12sp" />
     </LinearLayout>

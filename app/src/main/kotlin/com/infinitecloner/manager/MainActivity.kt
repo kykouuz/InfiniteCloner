@@ -13,6 +13,7 @@ import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.widget.EditText
+import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
@@ -21,7 +22,9 @@ import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
+import androidx.recyclerview.widget.DiffUtil
 import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.ListAdapter
 import androidx.recyclerview.widget.RecyclerView
 import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
 import com.infinitecloner.core.clone.BatchCloneProgress
@@ -64,13 +67,16 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
     private lateinit var workspaceCoordinator: WorkspaceSessionCoordinator
     private lateinit var iconLoader: AndroidAppIconLoader
 
-    private lateinit var tvHeaderSummary: TextView
     private lateinit var viewShizukuDot: View
     private lateinit var tvShizukuStatus: TextView
     private lateinit var btnAuthorizeShizuku: TextView
     private lateinit var btnOriginOsPower: TextView
-    private lateinit var btnTabClones: TextView
-    private lateinit var btnTabSources: TextView
+    private lateinit var btnTabClones: LinearLayout
+    private lateinit var ivTabClonesIcon: ImageView
+    private lateinit var tvTabClonesLabel: TextView
+    private lateinit var btnTabSources: LinearLayout
+    private lateinit var ivTabSourcesIcon: ImageView
+    private lateinit var tvTabSourcesLabel: TextView
     private lateinit var layoutBatchProgress: LinearLayout
     private lateinit var tvBatchProgressTitle: TextView
     private lateinit var pbBatchProgress: ProgressBar
@@ -81,6 +87,8 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
     private lateinit var swipeRefreshClones: SwipeRefreshLayout
     private lateinit var swipeRefreshSources: SwipeRefreshLayout
     private lateinit var layoutEmptyClones: LinearLayout
+    private lateinit var layoutEmptySearch: LinearLayout
+    private lateinit var layoutEmptySourcesSearch: LinearLayout
     private lateinit var rvCloneGroups: RecyclerView
     private lateinit var rvSourceApps: RecyclerView
 
@@ -142,13 +150,16 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
             onDevicePackageBroadcast(action, packageName)
         }
 
-        tvHeaderSummary = findViewById(R.id.tvHeaderSummary)
         viewShizukuDot = findViewById(R.id.viewShizukuDot)
         tvShizukuStatus = findViewById(R.id.tvShizukuStatus)
         btnAuthorizeShizuku = findViewById(R.id.btnAuthorizeShizuku)
         btnOriginOsPower = findViewById(R.id.btnOriginOsPower)
         btnTabClones = findViewById(R.id.btnTabClones)
+        ivTabClonesIcon = findViewById(R.id.ivTabClonesIcon)
+        tvTabClonesLabel = findViewById(R.id.tvTabClonesLabel)
         btnTabSources = findViewById(R.id.btnTabSources)
+        ivTabSourcesIcon = findViewById(R.id.ivTabSourcesIcon)
+        tvTabSourcesLabel = findViewById(R.id.tvTabSourcesLabel)
         layoutBatchProgress = findViewById(R.id.layoutBatchProgress)
         tvBatchProgressTitle = findViewById(R.id.tvBatchProgressTitle)
         pbBatchProgress = findViewById(R.id.pbBatchProgress)
@@ -159,13 +170,19 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
         swipeRefreshClones = findViewById(R.id.swipeRefreshClones)
         swipeRefreshSources = findViewById(R.id.swipeRefreshSources)
         layoutEmptyClones = findViewById(R.id.layoutEmptyClones)
+        layoutEmptySearch = findViewById(R.id.layoutEmptySearch)
+        layoutEmptySourcesSearch = findViewById(R.id.layoutEmptySourcesSearch)
         rvCloneGroups = findViewById(R.id.rvCloneGroups)
         rvSourceApps = findViewById(R.id.rvSourceApps)
 
         SystemBarInsetsHelper.applyLightEdgeToEdge(
             activity = this,
             topInsetTarget = findViewById(R.id.layoutTopHeader),
-            bottomInsetTargets = listOf(rvCloneGroups, rvSourceApps),
+            bottomInsetTargets = listOf<View>(
+                findViewById<View>(R.id.layoutFloatingNavContainer),
+                rvCloneGroups,
+                rvSourceApps,
+            ),
         )
 
         configureSwipeRefreshLayouts()
@@ -173,16 +190,22 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
         btnAuthorizeShizuku.setOnClickListener {
             shizukuInstaller.requestPermission(SHIZUKU_PERMISSION_REQUEST_CODE)
         }
-        findViewById<TextView>(R.id.btnOpenHelp).setOnClickListener {
+        findViewById<ImageButton>(R.id.btnOpenHelp).setOnClickListener {
             showUsageGuideDialog()
         }
-        findViewById<TextView>(R.id.btnOpenDiagnostics).setOnClickListener {
+        findViewById<ImageButton>(R.id.btnOpenDiagnostics).setOnClickListener {
             startActivity(Intent(this, DiagnosticsActivity::class.java))
         }
-        findViewById<TextView>(R.id.btnOpenSettings).setOnClickListener {
+        findViewById<ImageButton>(R.id.btnOpenSettings).setOnClickListener {
             startActivity(Intent(this, SettingsActivity::class.java))
         }
         btnClearSearch.setOnClickListener {
+            etSearch.text?.clear()
+        }
+        findViewById<TextView>(R.id.btnEmptyClearSearch).setOnClickListener {
+            etSearch.text?.clear()
+        }
+        findViewById<TextView>(R.id.btnEmptySourcesClearSearch).setOnClickListener {
             etSearch.text?.clear()
         }
         if (OriginOsSettingsNavigator.isVivoOriginOsDevice()) {
@@ -309,24 +332,32 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
 
     private fun renderTabChrome() {
         val totalClones = allCloneGroups.sumOf { it.clones.size }
-        btnTabClones.text = if (totalClones > 0) "已装分身 ($totalClones)" else getString(R.string.tab_installed_clones)
-        btnTabSources.text = getString(R.string.tab_create_clones)
+        tvTabClonesLabel.text = if (totalClones > 0) "已装分身 ($totalClones)" else getString(R.string.tab_installed_clones)
+        tvTabSourcesLabel.text = getString(R.string.tab_create_clones)
 
         if (activeTab == HomeTab.INSTALLED_CLONES) {
-            btnTabClones.setBackgroundResource(R.drawable.bg_tab_selected)
-            btnTabClones.setTextColor(0xFF1D4ED8.toInt())
-            btnTabClones.setTypeface(null, Typeface.BOLD)
+            btnTabClones.setBackgroundResource(R.drawable.bg_floating_tab_selected)
+            tvTabClonesLabel.setTextColor(0xFF1D4ED8.toInt())
+            tvTabClonesLabel.setTypeface(null, Typeface.BOLD)
+            ivTabClonesIcon.setColorFilter(0xFF1D4ED8.toInt())
+
             btnTabSources.background = null
-            btnTabSources.setTextColor(0xFF475569.toInt())
-            btnTabSources.setTypeface(null, Typeface.NORMAL)
+            tvTabSourcesLabel.setTextColor(0xFF475569.toInt())
+            tvTabSourcesLabel.setTypeface(null, Typeface.NORMAL)
+            ivTabSourcesIcon.setColorFilter(0xFF475569.toInt())
+
             etSearch.setHint(R.string.search_clones_hint)
         } else {
-            btnTabSources.setBackgroundResource(R.drawable.bg_tab_selected)
-            btnTabSources.setTextColor(0xFF1D4ED8.toInt())
-            btnTabSources.setTypeface(null, Typeface.BOLD)
+            btnTabSources.setBackgroundResource(R.drawable.bg_floating_tab_selected)
+            tvTabSourcesLabel.setTextColor(0xFF1D4ED8.toInt())
+            tvTabSourcesLabel.setTypeface(null, Typeface.BOLD)
+            ivTabSourcesIcon.setColorFilter(0xFF1D4ED8.toInt())
+
             btnTabClones.background = null
-            btnTabClones.setTextColor(0xFF475569.toInt())
-            btnTabClones.setTypeface(null, Typeface.NORMAL)
+            tvTabClonesLabel.setTextColor(0xFF475569.toInt())
+            tvTabClonesLabel.setTypeface(null, Typeface.NORMAL)
+            ivTabClonesIcon.setColorFilter(0xFF475569.toInt())
+
             etSearch.setHint(R.string.search_hint)
         }
     }
@@ -336,28 +367,28 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
         when (orchestrator.currentShizukuStatus()) {
             ShizukuStatus.READY -> {
                 dotColor = 0xFF10B981.toInt()
-                tvShizukuStatus.text = "Shizuku 静默模式已就绪"
+                tvShizukuStatus.text = "Shizuku 已就绪"
                 tvShizukuStatus.setTextColor(0xFF065F46.toInt())
                 btnAuthorizeShizuku.visibility = View.GONE
             }
 
             ShizukuStatus.PERMISSION_REQUIRED -> {
                 dotColor = 0xFFF59E0B.toInt()
-                tvShizukuStatus.text = "Shizuku 已运行 · 待授权静默操作"
+                tvShizukuStatus.text = "Shizuku 待授权"
                 tvShizukuStatus.setTextColor(0xFF92400E.toInt())
                 btnAuthorizeShizuku.visibility = View.VISIBLE
             }
 
             ShizukuStatus.NOT_RUNNING -> {
                 dotColor = 0xFF94A3B8.toInt()
-                tvShizukuStatus.text = "系统确认模式 · Shizuku 未启动"
+                tvShizukuStatus.text = "Shizuku 未启动 · 系统确认"
                 tvShizukuStatus.setTextColor(0xFF475569.toInt())
                 btnAuthorizeShizuku.visibility = View.GONE
             }
 
             ShizukuStatus.NOT_INSTALLED -> {
                 dotColor = 0xFF94A3B8.toInt()
-                tvShizukuStatus.text = "系统确认模式 · 未安装 Shizuku"
+                tvShizukuStatus.text = "未安装 Shizuku · 系统确认"
                 tvShizukuStatus.setTextColor(0xFF475569.toInt())
                 btnAuthorizeShizuku.visibility = View.GONE
             }
@@ -602,12 +633,7 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
         allCloneGroups = snapshot.cloneGroups
         allSourceApps = snapshot.sourceApps
 
-        val totalClones = snapshot.cloneGroups.sumOf { it.clones.size }
         val pendingUpgradeGroups = snapshot.cloneGroups.count { it.needsOverlayUpgrade }
-        val incompatibleCount = snapshot.sourceApps.count { !it.canCreateClone }
-
-        tvHeaderSummary.text =
-            "${snapshot.cloneGroups.size} 组已装分身（共 $totalClones 个）· ${snapshot.sourceApps.size} 个源应用"
 
         defaultClonesStatusSummary = if (pendingUpgradeGroups > 0) {
             "有 $pendingUpgradeGroups 组源应用大版本已更新，建议点击卡片内「一键无损覆盖升级」"
@@ -645,17 +671,22 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
 
             if (allCloneGroups.isEmpty() && trimmed.isEmpty()) {
                 layoutEmptyClones.visibility = View.VISIBLE
+                layoutEmptySearch.visibility = View.GONE
+                rvCloneGroups.visibility = View.GONE
+            } else if (trimmed.isNotEmpty() && filteredGroups.isEmpty()) {
+                layoutEmptyClones.visibility = View.GONE
+                layoutEmptySearch.visibility = View.VISIBLE
                 rvCloneGroups.visibility = View.GONE
             } else {
                 layoutEmptyClones.visibility = View.GONE
+                layoutEmptySearch.visibility = View.GONE
                 rvCloneGroups.visibility = View.VISIBLE
             }
 
             if (!isBusy) {
                 updateStatusBar(
                     when {
-                        trimmed.isNotEmpty() && filteredGroups.isEmpty() ->
-                            "未找到匹配「${rawQuery.trim()}」的已安装分身实例"
+                        trimmed.isNotEmpty() && filteredGroups.isEmpty() -> ""
                         trimmed.isNotEmpty() ->
                             "共筛选出 ${filteredGroups.size} 组（${filteredGroups.sumOf { it.clones.size }} 个分身）"
                         else -> recentOperationBanner ?: defaultClonesStatusSummary
@@ -666,8 +697,8 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
             swipeRefreshClones.visibility = View.GONE
             swipeRefreshSources.visibility = View.VISIBLE
             layoutEmptyClones.visibility = View.GONE
+            layoutEmptySearch.visibility = View.GONE
             rvCloneGroups.visibility = View.GONE
-            rvSourceApps.visibility = View.VISIBLE
 
             val filteredSources = if (trimmed.isEmpty()) {
                 allSourceApps
@@ -684,11 +715,18 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
                 iconRevision = iconLoader.revision(),
             )
 
+            if (trimmed.isNotEmpty() && filteredSources.isEmpty()) {
+                layoutEmptySourcesSearch.visibility = View.VISIBLE
+                rvSourceApps.visibility = View.GONE
+            } else {
+                layoutEmptySourcesSearch.visibility = View.GONE
+                rvSourceApps.visibility = View.VISIBLE
+            }
+
             if (!isBusy) {
                 updateStatusBar(
                     when {
-                        trimmed.isNotEmpty() && filteredSources.isEmpty() ->
-                            "未找到匹配「${rawQuery.trim()}」的已安装第三方源应用"
+                        trimmed.isNotEmpty() && filteredSources.isEmpty() -> ""
                         trimmed.isNotEmpty() ->
                             "共筛选出 ${filteredSources.size} 个匹配「${rawQuery.trim()}」的源应用"
                         else -> recentOperationBanner ?: defaultSourceStatusSummary
@@ -1301,9 +1339,8 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
     private class SourceAppAdapter(
         private val iconLoader: AndroidAppIconLoader,
         private val onCreateClick: (SourceAppCatalogItem) -> Unit,
-    ) : RecyclerView.Adapter<SourceAppAdapter.ViewHolder>() {
+    ) : ListAdapter<SourceAppCatalogItem, SourceAppAdapter.ViewHolder>(SourceDiffCallback) {
 
-        private var items: List<SourceAppCatalogItem> = emptyList()
         private var busyPackage: String? = null
         private var anyBusy: Boolean = false
         private var lastIconRevision: Long = -1L
@@ -1314,18 +1351,21 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
             globalBusy: Boolean,
             iconRevision: Long,
         ) {
-            if (items == newItems &&
-                busyPackage == busyPackageName &&
-                anyBusy == globalBusy &&
-                lastIconRevision == iconRevision
-            ) {
-                return
-            }
-            items = newItems
+            val stateChanged = busyPackage != busyPackageName ||
+                anyBusy != globalBusy ||
+                lastIconRevision != iconRevision
             busyPackage = busyPackageName
             anyBusy = globalBusy
             lastIconRevision = iconRevision
-            notifyDataSetChanged()
+
+            submitList(newItems) {
+                if (stateChanged && itemCount > 0) {
+                    notifyItemRangeChanged(0, itemCount, PAYLOAD_SOURCE_STATE)
+                }
+            }
+            if (stateChanged && newItems == currentList && itemCount > 0) {
+                notifyItemRangeChanged(0, itemCount, PAYLOAD_SOURCE_STATE)
+            }
         }
 
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): ViewHolder {
@@ -1334,10 +1374,18 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
             return ViewHolder(view)
         }
 
-        override fun getItemCount(): Int = items.size
+        override fun onBindViewHolder(holder: ViewHolder, position: Int, payloads: MutableList<Any>) {
+            if (payloads.isEmpty()) {
+                super.onBindViewHolder(holder, position, payloads)
+                return
+            }
+            val item = getItem(position)
+            iconLoader.bind(holder.ivAppIcon, item.packageName)
+            bindAction(holder, item)
+        }
 
         override fun onBindViewHolder(holder: ViewHolder, position: Int) {
-            val item = items[position]
+            val item = getItem(position)
             holder.tvAppName.text = item.displayName
             val splitTag = if (item.splitApkCount > 0) " · Split(${item.splitApkCount + 1})" else ""
             holder.tvPackageInfo.text = "${item.packageName} · v${item.versionName}$splitTag"
@@ -1351,6 +1399,10 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
                 holder.tvInstalledClonesBadge.visibility = View.GONE
             }
 
+            bindAction(holder, item)
+        }
+
+        private fun bindAction(holder: ViewHolder, item: SourceAppCatalogItem) {
             if (item.canCreateClone) {
                 holder.tvWarning.visibility = View.GONE
                 val isBusy = busyPackage == item.packageName
@@ -1378,6 +1430,22 @@ class MainActivity : AppCompatActivity(), CloneGroupActions {
             val tvInstalledClonesBadge: TextView = view.findViewById(R.id.tvInstalledClonesBadge)
             val tvWarning: TextView = view.findViewById(R.id.tvCompatibilityWarning)
             val btnCreate: TextView = view.findViewById(R.id.btnCreateClone)
+        }
+
+        private object SourceDiffCallback : DiffUtil.ItemCallback<SourceAppCatalogItem>() {
+            override fun areItemsTheSame(
+                oldItem: SourceAppCatalogItem,
+                newItem: SourceAppCatalogItem,
+            ): Boolean = oldItem.packageName == newItem.packageName
+
+            override fun areContentsTheSame(
+                oldItem: SourceAppCatalogItem,
+                newItem: SourceAppCatalogItem,
+            ): Boolean = oldItem == newItem
+        }
+
+        companion object {
+            private const val PAYLOAD_SOURCE_STATE = "source_state"
         }
     }
 
