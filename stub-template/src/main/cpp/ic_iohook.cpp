@@ -19,6 +19,7 @@
 #include <atomic>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 #define LOG_TAG "IcIoHook"
@@ -103,16 +104,99 @@ bool starts_with_path_prefix(const char *path, size_t path_len, const std::strin
     return path_len == plen || path[plen] == '/';
 }
 
-const char *redirect_path(const char *path, char *out_buf, size_t out_cap) {
+struct RedirectMatch {
+    const std::string *target;
+    size_t suffix_offset;
+    bool is_exact;
+};
+
+inline bool has_fast_bypass(const char *path) {
     if (path == nullptr || path[0] != '/' || !g_rules_ready.load(std::memory_order_acquire)) {
-        return path;
+        return true;
     }
-
     // Genuine unmodified source APK & native libs stay read-only passthrough
-    if (strncmp(path, "/data/app/", 10) == 0) {
-        return path;
+    return strncmp(path, "/data/app/", 10) == 0;
+}
+
+// Returns true when `path` is already normalized (aside from an optional single trailing slash)
+// and sets `norm_len` to the normalized length without allocating a stack buffer.
+inline bool is_clean_absolute_path(const char *path, size_t &norm_len) {
+    const char *p = path;
+    while (*p != '\0') {
+        if (*p == '/') {
+            if (p[1] == '/') {
+                return false;
+            }
+            if (p[1] == '.' &&
+                (p[2] == '\0' || p[2] == '/' ||
+                 (p[2] == '.' && (p[3] == '\0' || p[3] == '/')))) {
+                return false;
+            }
+            if (p[1] == '\0') {
+                size_t len = static_cast<size_t>(p - path);
+                norm_len = (len == 0) ? 1 : len;
+                return true;
+            }
+        }
+        ++p;
+    }
+    norm_len = static_cast<size_t>(p - path);
+    return true;
+}
+
+bool find_redirect_match(const char *norm, size_t norm_len, RedirectMatch &out) {
+    for (const auto &exact : g_exact_rules) {
+        if (norm_len == exact.exact_path.size() &&
+            memcmp(norm, exact.exact_path.data(), norm_len) == 0) {
+            out = RedirectMatch{&exact.target_path, 0, true};
+            return true;
+        }
     }
 
+    for (const auto &rule : g_prefix_rules) {
+        if (starts_with_path_prefix(norm, norm_len, rule.source_prefix)) {
+            out = RedirectMatch{&rule.target_prefix, rule.source_prefix.size(), false};
+            return true;
+        }
+    }
+
+    return false;
+}
+
+const char *write_redirect_match(
+    const char *orig_path,
+    const char *norm,
+    size_t norm_len,
+    const RedirectMatch &match,
+    char *out_buf,
+    size_t out_cap
+) {
+    if (match.is_exact) {
+        const std::string &target = *match.target;
+        if (target.size() + 1 <= out_cap) {
+            memcpy(out_buf, target.data(), target.size() + 1);
+            return out_buf;
+        }
+        return orig_path;
+    }
+
+    const std::string &target_prefix = *match.target;
+    size_t suffix_len = norm_len - match.suffix_offset;
+    size_t total_len = target_prefix.size() + suffix_len;
+    if (total_len + 1 > out_cap) {
+        return orig_path;
+    }
+    memcpy(out_buf, target_prefix.data(), target_prefix.size());
+    memcpy(out_buf + target_prefix.size(), norm + match.suffix_offset, suffix_len);
+    out_buf[total_len] = '\0';
+    return out_buf;
+}
+
+__attribute__((noinline)) const char *redirect_path_normalize_and_match(
+    const char *path,
+    char *out_buf,
+    size_t out_cap
+) {
     char normalized[PATH_MAX];
     if (!normalize_posix_path(path, normalized, sizeof(normalized))) {
         return path;
@@ -122,32 +206,61 @@ const char *redirect_path(const char *path, char *out_buf, size_t out_cap) {
     }
 
     size_t norm_len = strlen(normalized);
+    RedirectMatch match;
+    if (!find_redirect_match(normalized, norm_len, match)) {
+        return path;
+    }
+    return write_redirect_match(path, normalized, norm_len, match, out_buf, out_cap);
+}
 
-    for (const auto &exact : g_exact_rules) {
-        if (norm_len == exact.exact_path.size() &&
-            memcmp(normalized, exact.exact_path.data(), norm_len) == 0) {
-            if (exact.target_path.size() + 1 <= out_cap) {
-                memcpy(out_buf, exact.target_path.data(), exact.target_path.size() + 1);
-                return out_buf;
-            }
-            return path;
-        }
+template <typename Fn>
+__attribute__((noinline)) auto with_redirected_path_from_match(
+    const char *orig_path,
+    const char *norm,
+    size_t norm_len,
+    const RedirectMatch &match,
+    Fn &&fn
+) {
+    char buf[PATH_MAX];
+    const char *target = write_redirect_match(orig_path, norm, norm_len, match, buf, sizeof(buf));
+    return fn(target);
+}
+
+template <typename Fn>
+__attribute__((noinline)) auto with_redirected_path_normalize(const char *path, Fn &&fn) {
+    char buf[PATH_MAX];
+    const char *target = redirect_path_normalize_and_match(path, buf, sizeof(buf));
+    return fn(target);
+}
+
+template <typename Fn>
+inline auto with_redirected_path(const char *path, Fn &&fn) {
+    if (has_fast_bypass(path)) {
+        return fn(path);
     }
 
-    for (const auto &rule : g_prefix_rules) {
-        if (starts_with_path_prefix(normalized, norm_len, rule.source_prefix)) {
-            size_t suffix_len = norm_len - rule.source_prefix.size();
-            size_t total_len = rule.target_prefix.size() + suffix_len;
-            if (total_len + 1 > out_cap) {
-                return path;
-            }
-            memcpy(out_buf, rule.target_prefix.data(), rule.target_prefix.size());
-            memcpy(out_buf + rule.target_prefix.size(), normalized + rule.source_prefix.size(), suffix_len + 1);
-            return out_buf;
+    size_t norm_len = 0;
+    if (is_clean_absolute_path(path, norm_len)) {
+        if (norm_len >= PATH_MAX) {
+            return fn(path);
         }
+        RedirectMatch match;
+        if (!find_redirect_match(path, norm_len, match)) {
+            return fn(path);
+        }
+        return with_redirected_path_from_match(path, path, norm_len, match, std::forward<Fn>(fn));
     }
 
-    return path;
+    return with_redirected_path_normalize(path, std::forward<Fn>(fn));
+}
+
+template <typename Fn>
+inline auto with_redirected_paths2(const char *path1, const char *path2, Fn &&fn) {
+    return with_redirected_path(path1, [&](const char *t1) {
+        return with_redirected_path(path2, [&](const char *t2) {
+            return fn(t1, t2);
+        });
+    });
 }
 
 // ============================================================================
@@ -163,16 +276,16 @@ int proxy_open(const char *pathname, int flags, ...) {
         mode = static_cast<mode_t>(va_arg(ap, int));
         va_end(ap);
     }
-    char buf[PATH_MAX];
-    const char *target = redirect_path(pathname, buf, sizeof(buf));
-    return BYTEHOOK_CALL_PREV(proxy_open, target, flags, mode);
+    return with_redirected_path(pathname, [&](const char *target) {
+        return BYTEHOOK_CALL_PREV(proxy_open, target, flags, mode);
+    });
 }
 
 int proxy_open_2(const char *pathname, int flags) {
     BYTEHOOK_STACK_SCOPE();
-    char buf[PATH_MAX];
-    const char *target = redirect_path(pathname, buf, sizeof(buf));
-    return BYTEHOOK_CALL_PREV(proxy_open_2, target, flags);
+    return with_redirected_path(pathname, [&](const char *target) {
+        return BYTEHOOK_CALL_PREV(proxy_open_2, target, flags);
+    });
 }
 
 int proxy_openat(int dirfd, const char *pathname, int flags, ...) {
@@ -184,275 +297,261 @@ int proxy_openat(int dirfd, const char *pathname, int flags, ...) {
         mode = static_cast<mode_t>(va_arg(ap, int));
         va_end(ap);
     }
-    char buf[PATH_MAX];
-    const char *target = redirect_path(pathname, buf, sizeof(buf));
-    return BYTEHOOK_CALL_PREV(proxy_openat, dirfd, target, flags, mode);
+    return with_redirected_path(pathname, [&](const char *target) {
+        return BYTEHOOK_CALL_PREV(proxy_openat, dirfd, target, flags, mode);
+    });
 }
 
 int proxy_openat_2(int dirfd, const char *pathname, int flags) {
     BYTEHOOK_STACK_SCOPE();
-    char buf[PATH_MAX];
-    const char *target = redirect_path(pathname, buf, sizeof(buf));
-    return BYTEHOOK_CALL_PREV(proxy_openat_2, dirfd, target, flags);
+    return with_redirected_path(pathname, [&](const char *target) {
+        return BYTEHOOK_CALL_PREV(proxy_openat_2, dirfd, target, flags);
+    });
 }
 
 int proxy_creat(const char *pathname, mode_t mode) {
     BYTEHOOK_STACK_SCOPE();
-    char buf[PATH_MAX];
-    const char *target = redirect_path(pathname, buf, sizeof(buf));
-    return BYTEHOOK_CALL_PREV(proxy_creat, target, mode);
+    return with_redirected_path(pathname, [&](const char *target) {
+        return BYTEHOOK_CALL_PREV(proxy_creat, target, mode);
+    });
 }
 
 FILE *proxy_fopen(const char *pathname, const char *mode) {
     BYTEHOOK_STACK_SCOPE();
-    char buf[PATH_MAX];
-    const char *target = redirect_path(pathname, buf, sizeof(buf));
-    return BYTEHOOK_CALL_PREV(proxy_fopen, target, mode);
+    return with_redirected_path(pathname, [&](const char *target) {
+        return BYTEHOOK_CALL_PREV(proxy_fopen, target, mode);
+    });
 }
 
 FILE *proxy_freopen(const char *pathname, const char *mode, FILE *stream) {
     BYTEHOOK_STACK_SCOPE();
-    char buf[PATH_MAX];
-    const char *target = redirect_path(pathname, buf, sizeof(buf));
-    return BYTEHOOK_CALL_PREV(proxy_freopen, target, mode, stream);
+    return with_redirected_path(pathname, [&](const char *target) {
+        return BYTEHOOK_CALL_PREV(proxy_freopen, target, mode, stream);
+    });
 }
 
 DIR *proxy_opendir(const char *name) {
     BYTEHOOK_STACK_SCOPE();
-    char buf[PATH_MAX];
-    const char *target = redirect_path(name, buf, sizeof(buf));
-    return BYTEHOOK_CALL_PREV(proxy_opendir, target);
+    return with_redirected_path(name, [&](const char *target) {
+        return BYTEHOOK_CALL_PREV(proxy_opendir, target);
+    });
 }
 
 int proxy_stat(const char *pathname, struct stat *statbuf) {
     BYTEHOOK_STACK_SCOPE();
-    char buf[PATH_MAX];
-    const char *target = redirect_path(pathname, buf, sizeof(buf));
-    return BYTEHOOK_CALL_PREV(proxy_stat, target, statbuf);
+    return with_redirected_path(pathname, [&](const char *target) {
+        return BYTEHOOK_CALL_PREV(proxy_stat, target, statbuf);
+    });
 }
 
 int proxy_lstat(const char *pathname, struct stat *statbuf) {
     BYTEHOOK_STACK_SCOPE();
-    char buf[PATH_MAX];
-    const char *target = redirect_path(pathname, buf, sizeof(buf));
-    return BYTEHOOK_CALL_PREV(proxy_lstat, target, statbuf);
+    return with_redirected_path(pathname, [&](const char *target) {
+        return BYTEHOOK_CALL_PREV(proxy_lstat, target, statbuf);
+    });
 }
 
 int proxy_fstatat(int dirfd, const char *pathname, struct stat *statbuf, int flags) {
     BYTEHOOK_STACK_SCOPE();
-    char buf[PATH_MAX];
-    const char *target = redirect_path(pathname, buf, sizeof(buf));
-    return BYTEHOOK_CALL_PREV(proxy_fstatat, dirfd, target, statbuf, flags);
+    return with_redirected_path(pathname, [&](const char *target) {
+        return BYTEHOOK_CALL_PREV(proxy_fstatat, dirfd, target, statbuf, flags);
+    });
 }
 
 int proxy_statx(int dirfd, const char *pathname, int flags, unsigned int mask, void *statxbuf) {
     BYTEHOOK_STACK_SCOPE();
-    char buf[PATH_MAX];
-    const char *target = redirect_path(pathname, buf, sizeof(buf));
-    return BYTEHOOK_CALL_PREV(proxy_statx, dirfd, target, flags, mask, statxbuf);
+    return with_redirected_path(pathname, [&](const char *target) {
+        return BYTEHOOK_CALL_PREV(proxy_statx, dirfd, target, flags, mask, statxbuf);
+    });
 }
 
 int proxy_access(const char *pathname, int mode) {
     BYTEHOOK_STACK_SCOPE();
-    char buf[PATH_MAX];
-    const char *target = redirect_path(pathname, buf, sizeof(buf));
-    return BYTEHOOK_CALL_PREV(proxy_access, target, mode);
+    return with_redirected_path(pathname, [&](const char *target) {
+        return BYTEHOOK_CALL_PREV(proxy_access, target, mode);
+    });
 }
 
 int proxy_faccessat(int dirfd, const char *pathname, int mode, int flags) {
     BYTEHOOK_STACK_SCOPE();
-    char buf[PATH_MAX];
-    const char *target = redirect_path(pathname, buf, sizeof(buf));
-    return BYTEHOOK_CALL_PREV(proxy_faccessat, dirfd, target, mode, flags);
+    return with_redirected_path(pathname, [&](const char *target) {
+        return BYTEHOOK_CALL_PREV(proxy_faccessat, dirfd, target, mode, flags);
+    });
 }
 
 int proxy_mkdir(const char *pathname, mode_t mode) {
     BYTEHOOK_STACK_SCOPE();
-    char buf[PATH_MAX];
-    const char *target = redirect_path(pathname, buf, sizeof(buf));
-    return BYTEHOOK_CALL_PREV(proxy_mkdir, target, mode);
+    return with_redirected_path(pathname, [&](const char *target) {
+        return BYTEHOOK_CALL_PREV(proxy_mkdir, target, mode);
+    });
 }
 
 int proxy_mkdirat(int dirfd, const char *pathname, mode_t mode) {
     BYTEHOOK_STACK_SCOPE();
-    char buf[PATH_MAX];
-    const char *target = redirect_path(pathname, buf, sizeof(buf));
-    return BYTEHOOK_CALL_PREV(proxy_mkdirat, dirfd, target, mode);
+    return with_redirected_path(pathname, [&](const char *target) {
+        return BYTEHOOK_CALL_PREV(proxy_mkdirat, dirfd, target, mode);
+    });
 }
 
 int proxy_rmdir(const char *pathname) {
     BYTEHOOK_STACK_SCOPE();
-    char buf[PATH_MAX];
-    const char *target = redirect_path(pathname, buf, sizeof(buf));
-    return BYTEHOOK_CALL_PREV(proxy_rmdir, target);
+    return with_redirected_path(pathname, [&](const char *target) {
+        return BYTEHOOK_CALL_PREV(proxy_rmdir, target);
+    });
 }
 
 int proxy_unlink(const char *pathname) {
     BYTEHOOK_STACK_SCOPE();
-    char buf[PATH_MAX];
-    const char *target = redirect_path(pathname, buf, sizeof(buf));
-    return BYTEHOOK_CALL_PREV(proxy_unlink, target);
+    return with_redirected_path(pathname, [&](const char *target) {
+        return BYTEHOOK_CALL_PREV(proxy_unlink, target);
+    });
 }
 
 int proxy_unlinkat(int dirfd, const char *pathname, int flags) {
     BYTEHOOK_STACK_SCOPE();
-    char buf[PATH_MAX];
-    const char *target = redirect_path(pathname, buf, sizeof(buf));
-    return BYTEHOOK_CALL_PREV(proxy_unlinkat, dirfd, target, flags);
+    return with_redirected_path(pathname, [&](const char *target) {
+        return BYTEHOOK_CALL_PREV(proxy_unlinkat, dirfd, target, flags);
+    });
 }
 
 int proxy_remove(const char *pathname) {
     BYTEHOOK_STACK_SCOPE();
-    char buf[PATH_MAX];
-    const char *target = redirect_path(pathname, buf, sizeof(buf));
-    return BYTEHOOK_CALL_PREV(proxy_remove, target);
+    return with_redirected_path(pathname, [&](const char *target) {
+        return BYTEHOOK_CALL_PREV(proxy_remove, target);
+    });
 }
 
 int proxy_rename(const char *oldpath, const char *newpath) {
     BYTEHOOK_STACK_SCOPE();
-    char old_buf[PATH_MAX];
-    char new_buf[PATH_MAX];
-    const char *t_old = redirect_path(oldpath, old_buf, sizeof(old_buf));
-    const char *t_new = redirect_path(newpath, new_buf, sizeof(new_buf));
-    return BYTEHOOK_CALL_PREV(proxy_rename, t_old, t_new);
+    return with_redirected_paths2(oldpath, newpath, [&](const char *t_old, const char *t_new) {
+        return BYTEHOOK_CALL_PREV(proxy_rename, t_old, t_new);
+    });
 }
 
 int proxy_renameat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath) {
     BYTEHOOK_STACK_SCOPE();
-    char old_buf[PATH_MAX];
-    char new_buf[PATH_MAX];
-    const char *t_old = redirect_path(oldpath, old_buf, sizeof(old_buf));
-    const char *t_new = redirect_path(newpath, new_buf, sizeof(new_buf));
-    return BYTEHOOK_CALL_PREV(proxy_renameat, olddirfd, t_old, newdirfd, t_new);
+    return with_redirected_paths2(oldpath, newpath, [&](const char *t_old, const char *t_new) {
+        return BYTEHOOK_CALL_PREV(proxy_renameat, olddirfd, t_old, newdirfd, t_new);
+    });
 }
 
 int proxy_renameat2(int olddirfd, const char *oldpath, int newdirfd, const char *newpath, unsigned int flags) {
     BYTEHOOK_STACK_SCOPE();
-    char old_buf[PATH_MAX];
-    char new_buf[PATH_MAX];
-    const char *t_old = redirect_path(oldpath, old_buf, sizeof(old_buf));
-    const char *t_new = redirect_path(newpath, new_buf, sizeof(new_buf));
-    return BYTEHOOK_CALL_PREV(proxy_renameat2, olddirfd, t_old, newdirfd, t_new, flags);
+    return with_redirected_paths2(oldpath, newpath, [&](const char *t_old, const char *t_new) {
+        return BYTEHOOK_CALL_PREV(proxy_renameat2, olddirfd, t_old, newdirfd, t_new, flags);
+    });
 }
 
 ssize_t proxy_readlink(const char *pathname, char *buf, size_t bufsiz) {
     BYTEHOOK_STACK_SCOPE();
-    char pbuf[PATH_MAX];
-    const char *target = redirect_path(pathname, pbuf, sizeof(pbuf));
-    return BYTEHOOK_CALL_PREV(proxy_readlink, target, buf, bufsiz);
+    return with_redirected_path(pathname, [&](const char *target) {
+        return BYTEHOOK_CALL_PREV(proxy_readlink, target, buf, bufsiz);
+    });
 }
 
 ssize_t proxy_readlinkat(int dirfd, const char *pathname, char *buf, size_t bufsiz) {
     BYTEHOOK_STACK_SCOPE();
-    char pbuf[PATH_MAX];
-    const char *target = redirect_path(pathname, pbuf, sizeof(pbuf));
-    return BYTEHOOK_CALL_PREV(proxy_readlinkat, dirfd, target, buf, bufsiz);
+    return with_redirected_path(pathname, [&](const char *target) {
+        return BYTEHOOK_CALL_PREV(proxy_readlinkat, dirfd, target, buf, bufsiz);
+    });
 }
 
 int proxy_symlink(const char *target_path, const char *linkpath) {
     BYTEHOOK_STACK_SCOPE();
-    char t_buf[PATH_MAX];
-    char l_buf[PATH_MAX];
-    const char *t_target = redirect_path(target_path, t_buf, sizeof(t_buf));
-    const char *t_link = redirect_path(linkpath, l_buf, sizeof(l_buf));
-    return BYTEHOOK_CALL_PREV(proxy_symlink, t_target, t_link);
+    return with_redirected_paths2(target_path, linkpath, [&](const char *t_target, const char *t_link) {
+        return BYTEHOOK_CALL_PREV(proxy_symlink, t_target, t_link);
+    });
 }
 
 int proxy_symlinkat(const char *target_path, int newdirfd, const char *linkpath) {
     BYTEHOOK_STACK_SCOPE();
-    char t_buf[PATH_MAX];
-    char l_buf[PATH_MAX];
-    const char *t_target = redirect_path(target_path, t_buf, sizeof(t_buf));
-    const char *t_link = redirect_path(linkpath, l_buf, sizeof(l_buf));
-    return BYTEHOOK_CALL_PREV(proxy_symlinkat, t_target, newdirfd, t_link);
+    return with_redirected_paths2(target_path, linkpath, [&](const char *t_target, const char *t_link) {
+        return BYTEHOOK_CALL_PREV(proxy_symlinkat, t_target, newdirfd, t_link);
+    });
 }
 
 int proxy_link(const char *oldpath, const char *newpath) {
     BYTEHOOK_STACK_SCOPE();
-    char old_buf[PATH_MAX];
-    char new_buf[PATH_MAX];
-    const char *t_old = redirect_path(oldpath, old_buf, sizeof(old_buf));
-    const char *t_new = redirect_path(newpath, new_buf, sizeof(new_buf));
-    return BYTEHOOK_CALL_PREV(proxy_link, t_old, t_new);
+    return with_redirected_paths2(oldpath, newpath, [&](const char *t_old, const char *t_new) {
+        return BYTEHOOK_CALL_PREV(proxy_link, t_old, t_new);
+    });
 }
 
 int proxy_linkat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath, int flags) {
     BYTEHOOK_STACK_SCOPE();
-    char old_buf[PATH_MAX];
-    char new_buf[PATH_MAX];
-    const char *t_old = redirect_path(oldpath, old_buf, sizeof(old_buf));
-    const char *t_new = redirect_path(newpath, new_buf, sizeof(new_buf));
-    return BYTEHOOK_CALL_PREV(proxy_linkat, olddirfd, t_old, newdirfd, t_new, flags);
+    return with_redirected_paths2(oldpath, newpath, [&](const char *t_old, const char *t_new) {
+        return BYTEHOOK_CALL_PREV(proxy_linkat, olddirfd, t_old, newdirfd, t_new, flags);
+    });
 }
 
 int proxy_chmod(const char *pathname, mode_t mode) {
     BYTEHOOK_STACK_SCOPE();
-    char buf[PATH_MAX];
-    const char *target = redirect_path(pathname, buf, sizeof(buf));
-    return BYTEHOOK_CALL_PREV(proxy_chmod, target, mode);
+    return with_redirected_path(pathname, [&](const char *target) {
+        return BYTEHOOK_CALL_PREV(proxy_chmod, target, mode);
+    });
 }
 
 int proxy_fchmodat(int dirfd, const char *pathname, mode_t mode, int flags) {
     BYTEHOOK_STACK_SCOPE();
-    char buf[PATH_MAX];
-    const char *target = redirect_path(pathname, buf, sizeof(buf));
-    return BYTEHOOK_CALL_PREV(proxy_fchmodat, dirfd, target, mode, flags);
+    return with_redirected_path(pathname, [&](const char *target) {
+        return BYTEHOOK_CALL_PREV(proxy_fchmodat, dirfd, target, mode, flags);
+    });
 }
 
 int proxy_truncate(const char *pathname, off_t length) {
     BYTEHOOK_STACK_SCOPE();
-    char buf[PATH_MAX];
-    const char *target = redirect_path(pathname, buf, sizeof(buf));
-    return BYTEHOOK_CALL_PREV(proxy_truncate, target, length);
+    return with_redirected_path(pathname, [&](const char *target) {
+        return BYTEHOOK_CALL_PREV(proxy_truncate, target, length);
+    });
 }
 
 int proxy_chdir(const char *pathname) {
     BYTEHOOK_STACK_SCOPE();
-    char buf[PATH_MAX];
-    const char *target = redirect_path(pathname, buf, sizeof(buf));
-    return BYTEHOOK_CALL_PREV(proxy_chdir, target);
+    return with_redirected_path(pathname, [&](const char *target) {
+        return BYTEHOOK_CALL_PREV(proxy_chdir, target);
+    });
 }
 
 int proxy_statfs(const char *pathname, struct statfs *buf) {
     BYTEHOOK_STACK_SCOPE();
-    char pbuf[PATH_MAX];
-    const char *target = redirect_path(pathname, pbuf, sizeof(pbuf));
-    return BYTEHOOK_CALL_PREV(proxy_statfs, target, buf);
+    return with_redirected_path(pathname, [&](const char *target) {
+        return BYTEHOOK_CALL_PREV(proxy_statfs, target, buf);
+    });
 }
 
 int proxy_statvfs(const char *pathname, struct statvfs *buf) {
     BYTEHOOK_STACK_SCOPE();
-    char pbuf[PATH_MAX];
-    const char *target = redirect_path(pathname, pbuf, sizeof(pbuf));
-    return BYTEHOOK_CALL_PREV(proxy_statvfs, target, buf);
+    return with_redirected_path(pathname, [&](const char *target) {
+        return BYTEHOOK_CALL_PREV(proxy_statvfs, target, buf);
+    });
 }
 
 int proxy_utimensat(int dirfd, const char *pathname, const struct timespec times[2], int flags) {
     BYTEHOOK_STACK_SCOPE();
-    char buf[PATH_MAX];
-    const char *target = redirect_path(pathname, buf, sizeof(buf));
-    return BYTEHOOK_CALL_PREV(proxy_utimensat, dirfd, target, times, flags);
+    return with_redirected_path(pathname, [&](const char *target) {
+        return BYTEHOOK_CALL_PREV(proxy_utimensat, dirfd, target, times, flags);
+    });
 }
 
 char *proxy_realpath(const char *pathname, char *resolved_path) {
     BYTEHOOK_STACK_SCOPE();
-    char buf[PATH_MAX];
-    const char *target = redirect_path(pathname, buf, sizeof(buf));
-    return BYTEHOOK_CALL_PREV(proxy_realpath, target, resolved_path);
+    return with_redirected_path(pathname, [&](const char *target) {
+        return BYTEHOOK_CALL_PREV(proxy_realpath, target, resolved_path);
+    });
 }
 
 void *proxy_dlopen(const char *filename, int flag) {
     BYTEHOOK_STACK_SCOPE();
-    char buf[PATH_MAX];
-    const char *target = redirect_path(filename, buf, sizeof(buf));
-    return BYTEHOOK_CALL_PREV(proxy_dlopen, target, flag);
+    return with_redirected_path(filename, [&](const char *target) {
+        return BYTEHOOK_CALL_PREV(proxy_dlopen, target, flag);
+    });
 }
 
 void *proxy_android_dlopen_ext(const char *filename, int flag, const android_dlextinfo *extinfo) {
     BYTEHOOK_STACK_SCOPE();
-    char buf[PATH_MAX];
-    const char *target = redirect_path(filename, buf, sizeof(buf));
-    return BYTEHOOK_CALL_PREV(proxy_android_dlopen_ext, target, flag, extinfo);
+    return with_redirected_path(filename, [&](const char *target) {
+        return BYTEHOOK_CALL_PREV(proxy_android_dlopen_ext, target, flag, extinfo);
+    });
 }
 
 bool allow_fs_hook_caller(const char *caller_path_name, void * /* arg */) {
