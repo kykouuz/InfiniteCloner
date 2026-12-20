@@ -107,7 +107,6 @@ bool starts_with_path_prefix(const char *path, size_t path_len, const std::strin
 struct RedirectMatch {
     const std::string *target;
     size_t suffix_offset;
-    bool is_exact;
 };
 
 inline bool has_fast_bypass(const char *path) {
@@ -148,14 +147,14 @@ bool find_redirect_match(const char *norm, size_t norm_len, RedirectMatch &out) 
     for (const auto &exact : g_exact_rules) {
         if (norm_len == exact.exact_path.size() &&
             memcmp(norm, exact.exact_path.data(), norm_len) == 0) {
-            out = RedirectMatch{&exact.target_path, 0, true};
+            out = RedirectMatch{&exact.target_path, norm_len};
             return true;
         }
     }
 
     for (const auto &rule : g_prefix_rules) {
         if (starts_with_path_prefix(norm, norm_len, rule.source_prefix)) {
-            out = RedirectMatch{&rule.target_prefix, rule.source_prefix.size(), false};
+            out = RedirectMatch{&rule.target_prefix, rule.source_prefix.size()};
             return true;
         }
     }
@@ -171,24 +170,16 @@ const char *write_redirect_match(
     char *out_buf,
     size_t out_cap
 ) {
-    if (match.is_exact) {
-        const std::string &target = *match.target;
-        if (target.size() + 1 <= out_cap) {
-            memcpy(out_buf, target.data(), target.size() + 1);
-            return out_buf;
-        }
-        return orig_path;
-    }
-
-    const std::string &target_prefix = *match.target;
+    const std::string &target = *match.target;
     size_t suffix_len = norm_len - match.suffix_offset;
-    size_t total_len = target_prefix.size() + suffix_len;
-    if (total_len + 1 > out_cap) {
+    if (target.size() >= out_cap || suffix_len >= out_cap - target.size()) {
         return orig_path;
     }
-    memcpy(out_buf, target_prefix.data(), target_prefix.size());
-    memcpy(out_buf + target_prefix.size(), norm + match.suffix_offset, suffix_len);
-    out_buf[total_len] = '\0';
+    memcpy(out_buf, target.data(), target.size());
+    if (suffix_len > 0) {
+        memcpy(out_buf + target.size(), norm + match.suffix_offset, suffix_len);
+    }
+    out_buf[target.size() + suffix_len] = '\0';
     return out_buf;
 }
 
@@ -214,22 +205,16 @@ __attribute__((noinline)) const char *redirect_path_normalize_and_match(
 }
 
 template <typename Fn>
-__attribute__((noinline)) auto with_redirected_path_from_match(
-    const char *orig_path,
-    const char *norm,
+__attribute__((noinline)) auto with_redirected_path_slow(
+    const char *path,
     size_t norm_len,
-    const RedirectMatch &match,
+    const RedirectMatch *match,
     Fn &&fn
 ) {
     char buf[PATH_MAX];
-    const char *target = write_redirect_match(orig_path, norm, norm_len, match, buf, sizeof(buf));
-    return fn(target);
-}
-
-template <typename Fn>
-__attribute__((noinline)) auto with_redirected_path_normalize(const char *path, Fn &&fn) {
-    char buf[PATH_MAX];
-    const char *target = redirect_path_normalize_and_match(path, buf, sizeof(buf));
+    const char *target = (match != nullptr)
+        ? write_redirect_match(path, path, norm_len, *match, buf, sizeof(buf))
+        : redirect_path_normalize_and_match(path, buf, sizeof(buf));
     return fn(target);
 }
 
@@ -248,10 +233,10 @@ inline auto with_redirected_path(const char *path, Fn &&fn) {
         if (!find_redirect_match(path, norm_len, match)) {
             return fn(path);
         }
-        return with_redirected_path_from_match(path, path, norm_len, match, std::forward<Fn>(fn));
+        return with_redirected_path_slow(path, norm_len, &match, std::forward<Fn>(fn));
     }
 
-    return with_redirected_path_normalize(path, std::forward<Fn>(fn));
+    return with_redirected_path_slow(path, 0, nullptr, std::forward<Fn>(fn));
 }
 
 template <typename Fn>
